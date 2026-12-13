@@ -5,17 +5,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { CATALOG, byId } from "./catalog.js";
+import * as os from "node:os";
 import {
   EUCLID_HOME, GUIDE_PATH, LAKE_MISSING, LEAN_DIR, VERSION, Workspace,
-  buildReport, buildStatement, certify, checkFile, initWorkspace, leanDef, resultKey, submit,
+  buildReport, buildStatement, certify, checkFile, initWorkspace, leanDef, resultKey, run, submit,
 } from "./core.js";
-import { deploymentCheck, isProgramAddress, loadResolution, provenanceLine, resolveProgram } from "./resolve.js";
+import { VERIFY_API, deploymentCheck, isProgramAddress, loadResolution, provenanceLine, resolveProgram } from "./resolve.js";
 
 const INSTRUCTIONS = `Euclid turns you into a Lean 4 verifier for Solana programs.
 Given a program's source, you model its arithmetic and state transitions in Lean, then prove or
 disprove a fixed catalog of security theorems (flash-loan safety, share inflation, rounding and
 fee bypass, oracle manipulation, same-slot sniping, CPI desync, …). The theorem statements are
 owned by this server; you supply only a model and proofs, and Lean's kernel judges them.
+
+If a tool fails for an environment reason (Lean missing, a download blocked, the verification
+service unreachable), call \`doctor\`: it says exactly what is missing and how to fix it.
 
 Start by calling \`guide\`. If you were given a program address, call \`resolve_program\` next: it
 finds the source through Solana verified builds. Then: workspace_init → catalog → ws_write
@@ -223,6 +227,96 @@ server.registerTool(
     }),
 );
 
+// ---- doctor ----------------------------------------------------------------------------
+
+server.registerTool(
+  "doctor",
+  {
+    title: "Check that this machine can run Euclid",
+    description:
+      "Checks everything the other tools depend on and says how to fix what is missing: Node, git, Lean (elan and the pinned toolchain), the sandbox used by `certify`, and network access to GitHub and to the verification service. Run it once after installing, and whenever another tool fails for an environment reason. With `install_toolchain`, it also downloads the pinned Lean toolchain now (about 650 MB) instead of on first use.",
+    inputSchema: {
+      install_toolchain: z.boolean().optional().describe("Download the pinned Lean toolchain now if it is not installed. Can take several minutes."),
+    },
+  },
+  ({ install_toolchain }) =>
+    guard(async () => {
+      const pin = fs.readFileSync(path.join(LEAN_DIR, "euclid-obligations", "lean-toolchain"), "utf8").trim();
+      const tag = pin.split(":")[1] ?? pin;
+      const tmp = os.tmpdir();
+      const checks: { check: string; ok: boolean; detail: string; fix?: string }[] = [];
+      const add = (check: string, ok: boolean, detail: string, fix?: string) => checks.push({ check, ok, detail, ...(ok || !fix ? {} : { fix }) });
+
+      const major = Number(process.versions.node.split(".")[0]);
+      add("Node.js", major >= 20, `v${process.versions.node}`, "Install Node 20 or newer.");
+
+      const git = await run("git", ["--version"], tmp, 15_000);
+      add("git", git.code === 0, git.code === 0 ? git.stdout.trim() : "not found", "Install git; `resolve_program` clones repositories with it.");
+
+      const manualToolchain =
+        `If elan cannot reach its download server, download the archive for this platform from https://github.com/leanprover/lean4-nightly/releases/tag/${tag}, ` +
+        `extract it, and run: elan toolchain link ${pin} <extracted folder>`;
+      const elan = await run("elan", ["--version"], tmp, 15_000);
+      add("elan (Lean toolchain manager)", elan.code === 0, elan.code === 0 ? elan.stdout.trim() : "not found", "Install elan: https://lean-lang.org/install/ . Every proof tool needs it.");
+      let toolchain = false;
+      if (elan.code === 0) {
+        const has = async () => (await run("elan", ["toolchain", "list"], tmp, 15_000)).stdout.split("\n").some((l) => l.trim().startsWith(pin));
+        toolchain = await has();
+        let detail = toolchain ? "installed" : "not installed; it would be downloaded (about 650 MB) the first time a workspace is created";
+        if (!toolchain && install_toolchain) {
+          const inst = await run("elan", ["toolchain", "install", pin], tmp, 1_800_000);
+          toolchain = await has();
+          detail = toolchain ? "installed just now" : `install failed: ${(inst.stderr || inst.stdout).trim().slice(-400)}`;
+        }
+        add(`Lean toolchain ${pin}`, toolchain, detail, `Run \`doctor\` with install_toolchain, or: elan toolchain install ${pin}. ${manualToolchain}`);
+      } else {
+        add(`Lean toolchain ${pin}`, false, "cannot be checked without elan", manualToolchain);
+      }
+
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      const bwrap = await run(process.env.COMPARATOR_BWRAP || "bwrap", ["--version"], tmp, 10_000);
+      const sandbox = bwrap.code === 0 && !isRoot;
+      add(
+        "Sandbox for `certify` (optional)", sandbox,
+        sandbox ? bwrap.stdout.trim() : process.platform !== "linux" ? `not available on ${process.platform}` : isRoot ? "running as root" : "bubblewrap not found",
+        "Without it `certify` still replays every proof through the kernel, unsandboxed, and the certificate says so. For a sandboxed run use Linux with bubblewrap as a non-root user, or the workspace's GitHub workflow.",
+      );
+
+      const gh = await run("git", ["ls-remote", "--heads", "https://github.com/EuclidProofs/Flash-Loans-Lean", "main"], tmp, 30_000);
+      add("Network: GitHub (cloning program sources)", gh.code === 0, gh.code === 0 ? "reachable" : (gh.stderr.trim().split("\n").pop() ?? "unreachable").slice(0, 200),
+        "`resolve_program` needs to clone from the code host named in the verification record. Audits of local source do not need this.");
+
+      let api = false;
+      let apiDetail: string;
+      try {
+        const res = await fetch(`${VERIFY_API}/status/11111111111111111111111111111111`, { signal: AbortSignal.timeout(10_000) });
+        api = res.ok || res.status === 404;
+        apiDetail = api ? "reachable" : `answered HTTP ${res.status}`;
+      } catch (e) {
+        apiDetail = e instanceof Error ? (e.cause instanceof Error ? e.cause.message : e.message) : String(e);
+      }
+      add(`Network: verification service (${VERIFY_API})`, api, apiDetail,
+        "`resolve_program` cannot look up addresses without it. Behind a proxy, start the server with NODE_USE_ENV_PROXY=1 (Node 22.21+ or 24+) so HTTPS_PROXY is honoured. Otherwise run the server on a machine with open internet access, or audit from a repository or local path instead of an address.");
+
+      let writable = true;
+      try {
+        fs.mkdirSync(EUCLID_HOME, { recursive: true });
+        fs.accessSync(EUCLID_HOME, fs.constants.W_OK);
+      } catch {
+        writable = false;
+      }
+      add(`Workspace folder (${EUCLID_HOME})`, writable, writable ? "writable" : "not writable", "Set EUCLID_HOME to a folder this user can write to.");
+
+      const okOf = (name: string) => checks.find((c) => c.check.startsWith(name))?.ok ?? false;
+      return json({
+        can_prove: okOf("Node.js") && okOf("elan") && toolchain && writable,
+        can_resolve_addresses: okOf("git") && okOf("Network: GitHub") && api,
+        certify_is_sandboxed: sandbox,
+        checks,
+      });
+    }),
+);
+
 // ---- program resolution ----------------------------------------------------------------
 
 server.registerTool(
@@ -292,7 +386,10 @@ server.registerTool(
       setCurrent(ws.root);
       if (build.missing) return fail(`Workspace created at ${ws.root}, but ${LAKE_MISSING}`);
       if (build.code !== 0) {
-        return fail(`Workspace created at ${ws.root}, but the library build failed:\n${(build.stdout + build.stderr).slice(-2500)}`);
+        return fail(
+          `Workspace created at ${ws.root}, but the library build failed. If the output below is about downloading a toolchain, run \`doctor\`.\n` +
+            (build.stdout + build.stderr).slice(-2500),
+        );
       }
       return text(
         `Workspace ready at ${ws.root}\n` +

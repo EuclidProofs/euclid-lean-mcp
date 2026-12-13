@@ -14,6 +14,7 @@ Built on [`solana-flash-guard`](https://github.com/EuclidProofs/Flash-Loans-Lean
 
 | Tool | Purpose |
 | --- | --- |
+| `doctor` | Checks this machine (Node, git, Lean toolchain, sandbox, network) and says how to fix what is missing. |
 | `guide` | The method: workflow, Rust→Lean modelling rules, proof playbook for core Lean (no Mathlib), tested pitfalls, what the judge rejects. |
 | `catalog`, `theorem` | The 15 security theorems and 3 model-sanity theorems, with exact Lean statements, refutation forms, hints and references. |
 | `library` | Browse and search the proof library: fixed-point lemmas, the flash-loan adversary, hostile stake-pool / AMM / oracle / vault models, ten worked exploit modules. |
@@ -68,6 +69,11 @@ about the address and answers in one of four ways:
 The certificate pins the deployed program's hash. `report` with `check_deployment` asks
 again and states whether the program has changed since; a frozen program cannot change.
 
+Source folders are named by the commit they hold and are never reused on trust: a
+program without a recorded commit is fetched again on every resolution, and a folder that
+was edited after cloning is replaced. A verification service that is down or answers
+with an error is reported as such, never as "not verified".
+
 What this relies on: the verify API's answer is trusted, not re-derived. To check it
 yourself, rebuild with `solana-verify verify-from-repo`. Repository URLs are treated as
 untrusted input: https only, known code hosts only (`EUCLID_REPO_HOSTS`), no submodules,
@@ -106,7 +112,14 @@ Claude Desktop, Cursor and other clients (`mcpServers` JSON):
 }
 ```
 
-`EUCLID_HOME` defaults to `~/euclid-audits`. Then ask the agent:
+`EUCLID_HOME` defaults to `~/euclid-audits`.
+
+**Run it on your own machine.** The server needs to download a Lean toolchain (about
+650 MB, once) and, for address lookups, to reach `verify.osec.io` and GitHub. Hosted agent
+sandboxes with a network allowlist usually block one or more of these. Ask the agent to
+call `doctor` first: it reports what works and how to fix what does not.
+
+Then ask the agent:
 
 > Verify the Solana program at ./programs/my-vault with Euclid.
 

@@ -1,6 +1,6 @@
 {
   "name": "euclid-lean-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MCP server that turns any agent into a Lean 4 verifier for Solana programs: a fixed theorem catalog, a hostile-environment proof library, and kernel-checked prove/disprove verdicts.",
   "license": "MIT",
   "type": "module",

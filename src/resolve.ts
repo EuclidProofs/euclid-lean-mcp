@@ -5,6 +5,7 @@
 // id, whether a reproducible build of a public repository matches the deployed bytes.
 // This module trusts that report; it does not rebuild the program itself.
 
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EUCLID_HOME, run } from "./core.js";
@@ -47,6 +48,8 @@ export interface VerifyStatus {
   onChainHash?: string;
   executableHash?: string;
   repo?: string;
+  /** Why the repository URL on record could not be used, if it could not. */
+  repoProblem?: string;
   commit?: string;
   lastVerifiedAt?: string;
   isFrozen?: boolean;
@@ -123,35 +126,48 @@ export async function fetchStatus(programId: string): Promise<VerifyStatus> {
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) return { reachable: true, isVerified: false, message: `verify API answered HTTP ${res.status}` };
+    // 404 means "no record". Any other failure says nothing about the program: report it as
+    // the service being unavailable, never as "not verified".
+    if (res.status === 404) return { reachable: true, isVerified: false, message: "no record for this program" };
+    if (!res.ok) return { reachable: false, isVerified: false, error: `the service answered HTTP ${res.status}` };
     body = await res.json();
   } catch (e) {
-    return { reachable: false, isVerified: false, error: e instanceof Error ? e.message : String(e) };
+    const cause = e instanceof Error && e.cause instanceof Error ? `: ${e.cause.message}` : "";
+    return { reachable: false, isVerified: false, error: (e instanceof Error ? e.message : String(e)) + cause };
+  }
+  if (!body || typeof body !== "object" || typeof body.is_verified !== "boolean") {
+    return { reachable: false, isVerified: false, error: "the service returned an answer in an unexpected format" };
   }
   const str = (v: unknown) => (typeof v === "string" && v.trim() && v !== "None" ? v.trim() : undefined);
   let repo: string | undefined;
-  let commit = cleanCommit(body?.commit);
-  const rawRepo = str(body?.repo_url);
+  let repoProblem: string | undefined;
+  let commit = cleanCommit(body.commit);
+  const rawRepo = str(body.repo_url);
   if (rawRepo) {
     try {
       const ref = parseRepoUrl(rawRepo);
       repo = ref.url;
       commit ??= ref.commit;
-    } catch {
-      repo = undefined; // an unusable URL is treated as "no source on record"
+    } catch (e) {
+      repoProblem = `${e instanceof Error ? e.message : String(e)} (URL on record: ${rawRepo.slice(0, 200)})`;
     }
   }
+  const onChainHash = str(body.on_chain_hash);
+  const executableHash = str(body.executable_hash);
+  // "Verified" has to mean the rebuilt executable equals what is deployed.
+  const hashesAgree = !onChainHash || !executableHash || onChainHash === executableHash;
   return {
     reachable: true,
-    isVerified: body?.is_verified === true,
-    message: str(body?.message),
-    onChainHash: str(body?.on_chain_hash),
-    executableHash: str(body?.executable_hash),
+    isVerified: body.is_verified === true && hashesAgree,
+    message: hashesAgree ? str(body.message) : "the service says verified, but its on-chain and executable hashes differ; treated as not verified",
+    onChainHash,
+    executableHash,
     repo,
+    repoProblem,
     commit,
-    lastVerifiedAt: str(body?.last_verified_at),
-    isFrozen: typeof body?.is_frozen === "boolean" ? body.is_frozen : undefined,
-    isClosed: body?.is_closed === true,
+    lastVerifiedAt: str(body.last_verified_at),
+    isFrozen: typeof body.is_frozen === "boolean" ? body.is_frozen : undefined,
+    isClosed: body.is_closed === true,
   };
 }
 
@@ -166,32 +182,68 @@ async function git(cwd: string, args: string[], timeoutMs = 600_000): Promise<st
   return r.stdout.trim();
 }
 
-/** Checks out `commit` (or the default branch head) of `url` into `dir`; returns the full hash. */
-export async function cloneAt(url: string, commit: string | undefined, dir: string): Promise<string> {
-  if (fs.existsSync(path.join(dir, ".git"))) {
-    try {
-      const head = await git(dir, ["rev-parse", "HEAD"]);
-      if (!commit || head.startsWith(commit)) return head;
-    } catch {
-      /* fall through to a fresh clone */
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-  fs.mkdirSync(dir, { recursive: true });
-  await git(dir, ["init", "-q"]);
-  await git(dir, ["remote", "add", "origin", url]);
+/** True iff `dir` is an untouched checkout of `url` at exactly `fullHash`. */
+async function isPristine(dir: string, url: string, fullHash: string): Promise<boolean> {
   try {
-    // A full hash, or the default branch, can be fetched shallowly.
-    await git(dir, ["fetch", "-q", "--depth", "1", "--no-tags", "origin", commit && commit.length === 40 ? commit : "HEAD"]);
-    if (commit && commit.length !== 40) throw new Error("short hash: need history");
-    await git(dir, ["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    if (!fs.existsSync(path.join(dir, ".git"))) return false;
+    if ((await git(dir, ["rev-parse", "HEAD"])) !== fullHash) return false;
+    if ((await git(dir, ["config", "--get", "remote.origin.url"])) !== url) return false;
+    return (await git(dir, ["status", "--porcelain", "--untracked-files=all"])) === "";
   } catch {
-    // Short hashes and servers that refuse fetch-by-hash need the history.
-    await git(dir, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"]);
-    if (!commit) throw new Error("could not fetch the repository's default branch");
-    await git(dir, ["checkout", "-q", "--detach", commit]);
+    return false;
   }
-  return git(dir, ["rev-parse", "HEAD"]);
+}
+
+/**
+ * Fetches `commit` of `url` (or, with no commit, the default branch head as it is NOW) and
+ * returns the full hash and a directory holding exactly that commit.
+ *
+ * Directories are named by the commit they hold (`<parent>/<first 12 hex>`), so a path
+ * handed to a workspace never changes content later. Nothing is reused on trust: the
+ * repository is fetched every time there is no full hash to pin, and an existing directory
+ * is reused only if it is an unmodified checkout of the right commit.
+ */
+export async function cloneAt(url: string, commit: string | undefined, parent: string): Promise<{ hash: string; dir: string }> {
+  fs.mkdirSync(parent, { recursive: true });
+  if (commit && commit.length === 40) {
+    const known = path.join(parent, commit.slice(0, 12));
+    if (await isPristine(known, url, commit)) return { hash: commit, dir: known };
+  }
+  const tmp = path.join(parent, `.tmp-${randomBytes(6).toString("hex")}`);
+  fs.mkdirSync(tmp);
+  try {
+    await git(tmp, ["init", "-q"]);
+    await git(tmp, ["remote", "add", "origin", url]);
+    let shallowOk = false;
+    if (!commit || commit.length === 40) {
+      try {
+        // A full hash, or the default branch, can be fetched shallowly.
+        await git(tmp, ["fetch", "-q", "--depth", "1", "--no-tags", "origin", commit ?? "HEAD"]);
+        await git(tmp, ["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        shallowOk = true;
+      } catch (e) {
+        if (!commit) throw e;
+      }
+    }
+    if (!shallowOk) {
+      // Short hashes, and servers that refuse fetch-by-hash, need history (branches and tags).
+      await git(tmp, ["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]);
+      await git(tmp, ["checkout", "-q", "--detach", commit!]);
+    }
+    const hash = await git(tmp, ["rev-parse", "HEAD"]);
+    if (commit && !hash.startsWith(commit)) throw new Error(`checked out ${hash}, which is not the requested commit ${commit}`);
+    const dir = path.join(parent, hash.slice(0, 12));
+    if (await isPristine(dir, url, hash)) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } else {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.renameSync(tmp, dir);
+    }
+    return { hash, dir };
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
 }
 
 // ---- resolution ---------------------------------------------------------------------------
@@ -209,7 +261,7 @@ export function loadResolution(programId: string): Resolution | undefined {
 
 export type ResolveOutcome =
   | { ok: true; resolution: Resolution; notes: string[] }
-  | { ok: false; reason: "closed" | "no_source" | "unreachable"; message: string; status: VerifyStatus };
+  | { ok: false; reason: "closed" | "no_source" | "unusable_record" | "unreachable"; message: string; status: VerifyStatus };
 
 export async function resolveProgram(
   programId: string,
@@ -218,6 +270,7 @@ export async function resolveProgram(
 ): Promise<ResolveOutcome> {
   if (!isProgramAddress(programId)) throw new Error(`${programId} is not a Solana address (base58 encoding of 32 bytes)`);
   if (userCommit !== undefined && !cleanCommit(userCommit)) throw new Error("`commit` must be a 7–40 character hex commit hash");
+  if (userCommit !== undefined && !userRepo) throw new Error("`commit` is only used together with `repo`; a verified build brings its own commit");
   const userRef = userRepo ? parseRepoUrl(userRepo) : undefined;
   const status = await fetchStatus(programId);
   const previous = loadResolution(programId);
@@ -235,38 +288,51 @@ export async function resolveProgram(
     repo = status.repo;
     commit = status.commit;
     provenance = commit ? "verified" : "verified_unpinned";
-    if (userRef && userRef.url !== repo) {
+    if (userRef && userRef.url.toLowerCase() !== repo.toLowerCase()) {
       notes.push(`Ignored the supplied repository ${userRef.url}: the verified build points at ${repo}.`);
     }
     if (!commit) {
-      notes.push("The verification record names no commit. The repository's current head was cloned; it may be newer than what is deployed.");
+      notes.push("The verification record names no commit. The repository's head was fetched just now; it may be newer than what is deployed.");
     }
+  } else if (status.isVerified && !userRef) {
+    return {
+      ok: false, reason: "unusable_record", status,
+      message:
+        "A verified build is on record for this program, but its repository cannot be used: " +
+        (status.repoProblem ?? "the record names no repository") +
+        ". Nothing was cloned. If you trust that location, add its host to EUCLID_REPO_HOSTS and retry; or pass `repo` to audit other source, which will be labelled unmatched.",
+    };
   } else if (userRef) {
     repo = userRef.url;
     commit = cleanCommit(userCommit) ?? userRef.commit;
     provenance = "unmatched";
     notes.push(
-      status.reachable
-        ? "No verified build is on record for this program. The supplied source is NOT shown to match the deployed program."
-        : `The verification service could not be reached (${status.error}). The supplied source is treated as unmatched.`,
+      !status.reachable
+        ? `The verification service gave no usable answer (${status.error}). The supplied source is treated as unmatched.`
+        : status.isVerified
+          ? `A verified build is on record but its repository cannot be used (${status.repoProblem ?? "no repository named"}). The supplied source is NOT shown to match the deployed program.`
+          : "No verified build is on record for this program. The supplied source is NOT shown to match the deployed program.",
     );
   } else if (!status.reachable) {
     return {
       ok: false, reason: "unreachable", status,
-      message: `The verification service at ${VERIFY_API} could not be reached (${status.error}). Retry, or pass \`repo\` to proceed with source that will be labelled unmatched.`,
+      message: `The verification service at ${VERIFY_API} gave no usable answer (${status.error}). This says nothing about the program. Retry (the \`doctor\` tool checks connectivity), or pass \`repo\` to proceed with source that will be labelled unmatched.`,
     };
   } else {
     return {
       ok: false, reason: "no_source", status,
       message:
         "No verified build is on record for this program, so its address does not lead to source code. " +
+        (status.repo ? `The service does name a repository from an earlier or failed verification (${status.repo}); it is not confirmed to match. ` : "") +
         "If the program is open source, pass `repo` (and `commit`): the audit will run and be labelled as not matched to the deployed program. " +
         "If it is closed source, Euclid cannot verify it: the method needs source to model, and compiled bytecode alone is not enough.",
     };
   }
 
-  const dir = path.join(sourcesDir(programId), commit ? commit.slice(0, 12) : "head");
-  const resolvedCommit = await cloneAt(repo, commit, dir);
+  const { hash: resolvedCommit, dir } = await cloneAt(repo, commit, sourcesDir(programId));
+  if (provenance === "verified_unpinned" && previous?.provenance === "verified_unpinned" && previous.resolvedCommit !== resolvedCommit) {
+    notes.push(`The repository head moved since the last resolution (${previous.resolvedCommit.slice(0, 12)} → ${resolvedCommit.slice(0, 12)}). The earlier source is still at ${previous.sourcePath}.`);
+  }
   if (previous?.onChainHash && status.onChainHash && previous.onChainHash !== status.onChainHash) {
     notes.push(`The deployed program changed since it was last resolved here (on-chain hash ${previous.onChainHash.slice(0, 12)}… → ${status.onChainHash.slice(0, 12)}…). Earlier audits of this address are stale.`);
   }
@@ -290,13 +356,17 @@ export function provenanceLine(r: Resolution): string {
   }
 }
 
-/** Compares the pinned on-chain hash with the current one. */
+/** Compares the pinned deployment with what the verification service reports now. */
 export async function deploymentCheck(r: Resolution): Promise<string> {
   const now = await fetchStatus(r.programId);
   if (!now.reachable) return `could not check (${now.error})`;
   if (now.isClosed) return "**the program has been closed**";
+  if (r.onChainHash && now.onChainHash && now.onChainHash !== r.onChainHash) {
+    return `**CHANGED since resolution** (\`${r.onChainHash.slice(0, 12)}…\` → \`${now.onChainHash.slice(0, 12)}…\`): this certificate no longer describes the deployed program`;
+  }
+  if (r.provenance !== "unmatched" && !now.isVerified) {
+    return "**the program is no longer reported as verified**: the link between this source and the deployed program no longer holds";
+  }
   if (!r.onChainHash || !now.onChainHash) return "no on-chain hash on record to compare";
-  return now.onChainHash === r.onChainHash
-    ? `unchanged since resolution (on-chain hash \`${r.onChainHash.slice(0, 16)}…\`)`
-    : `**CHANGED since resolution** (\`${r.onChainHash.slice(0, 12)}…\` → \`${now.onChainHash.slice(0, 12)}…\`): this certificate no longer describes the deployed program`;
+  return `unchanged since resolution (on-chain hash \`${r.onChainHash.slice(0, 16)}…\`)`;
 }

@@ -17,7 +17,7 @@ export const LEAN_DIR = path.join(PKG_ROOT, "lean");
 export const GUIDE_PATH = path.join(PKG_ROOT, "guide", "GUIDE.md");
 export const OBLIGATIONS_PATH = path.join(LEAN_DIR, "euclid-obligations", "Euclid", "Obligations.lean");
 export const EUCLID_HOME = process.env.EUCLID_HOME || path.join(os.homedir(), "euclid-audits");
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 /** Commit of EuclidProofs/Flash-Loans-Lean vendored under lean/solana-flash-guard. */
 export const LIBRARY_COMMIT = "244ada1";
 export const PERMITTED_AXIOMS = ["propext", "Quot.sound", "Classical.choice"];
@@ -72,7 +72,8 @@ export function serial<T>(fn: () => Promise<T>): Promise<T> {
 
 export const LAKE_MISSING =
   "`lake` was not found. Install Lean 4 with elan (https://lean-lang.org/install/), then retry. " +
-  "The workspace pins its own toolchain in `lean-toolchain`; elan downloads it on first use.";
+  "The workspace pins its own toolchain in `lean-toolchain`; elan downloads it on first use. " +
+  "Run the `doctor` tool for a full check of this machine.";
 
 // ---------------------------------------------------------------------------------------
 // Lean text of the catalog statements, read from Obligations.lean so docs cannot drift
