@@ -1,0 +1,163 @@
+# euclid-lean-mcp
+
+An MCP server that turns any agent into a Lean 4 verifier for Solana programs.
+
+Point an agent at this server, give it a program's source, and it works through a fixed
+catalog of security theorems. For each one it must either **prove** it for the program's
+model or **disprove** it with a concrete exploit witness. The theorem statements are owned
+by the server, and Lean's kernel judges the result.
+
+Built on [`solana-flash-guard`](https://github.com/EuclidProofs/Flash-Loans-Lean)
+(vendored at commit `244ada1`, which includes the `AtomicSystem` / `FlashLoanSystem` split).
+
+## What the agent gets
+
+| Tool | Purpose |
+| --- | --- |
+| `guide` | The method: workflow, Rust→Lean modelling rules, proof playbook for core Lean (no Mathlib), tested pitfalls, what the judge rejects. |
+| `catalog`, `theorem` | The 15 security theorems and 3 model-sanity theorems, with exact Lean statements, refutation forms, hints and references. |
+| `library` | Browse and search the proof library: fixed-point lemmas, the flash-loan adversary, hostile stake-pool / AMM / oracle / vault models, ten worked exploit modules. |
+| `workspace_init`, `ws_write`, `ws_read`, `check` | A self-contained Lean project per audit, with compile errors returned as file / line / goal. |
+| `map_code` | The model↔source map and the list of assumptions that go into the certificate. |
+| `submit` | Records a verdict. The server writes the theorem statement; the agent supplies only model constants and a proof name. |
+| `certify` | Clean rebuild + `lake comparator`: statement comparison, axiom check, kernel replay. |
+| `status`, `report` | Progress, then `CERTIFICATE.md` and `certificate.json`. |
+
+There is also a prompt, `verify-solana-program`, that runs the whole workflow.
+
+## The catalog
+
+| Id | Property | Guards against |
+| --- | --- | --- |
+| FL-01 | No same-slot bundle lowers protocol equity | flash-loan drains, dual-rate donation, CPI desync |
+| FL-02 | With any flash-loan budget, no same-slot bundle raises attacker net wealth | flash-loan extraction, reward sniping |
+| INV-01 | A named invariant holds at every instruction boundary | CPI desync, reentrancy, accounting drift |
+| RT-01 | A round trip never returns more than was put in | rounding loops, epoch-boundary race, rate arbitrage |
+| FEE-01 | Every nonzero trade pays a nonzero fee | dust fee-bypass loops |
+| FEE-02 | The fee never exceeds the amount | truncating subtraction on net amounts |
+| SHR-01 | A deposit that mints zero shares takes zero assets | first-depositor share inflation |
+| SHR-02 | Deposit + donate + redeem returns at most stake + donation | share inflation, attacker leg |
+| SET-01 | Withdrawals pay at most a pro-rata slice of net equity | loss-haircut front-running |
+| ORC-01 | A relied-on value is capped independently of attacker-controlled state | AMM spot manipulation, stake-pool donation |
+| ORC-02 / ORC-03 | Inflow / outflow pricing is conservative across live and cached rates | Hylo-style dual-rate arbitrage, slashing |
+| ORC-04 | Accepted prices are fresh | stale oracle |
+| SLT-01 | Claims, votes and exits only strictly after the entry slot | same-slot flash-stake sniping |
+| CYC-01 | No route that returns to its starting asset is profitable | basket cycle arbitrage |
+| SAN-01…03 | The model has a valid state; some action can move attacker wealth / equity | vacuous or trivially true bundle proofs |
+
+Each property `P` is a Lean definition in
+[`lean/euclid-obligations/Euclid/Obligations.lean`](lean/euclid-obligations/Euclid/Obligations.lean),
+with a constructive `P.Refuted` and a proved lemma `P.Refuted → ¬ P`. So DISPROVED is a
+kernel-checked negation, not an opinion.
+
+## Install
+
+Requirements: Node 20+, and Lean 4 through [elan](https://lean-lang.org/install/). Each
+workspace pins its toolchain (`leanprover/lean4-nightly:nightly-2026-11-17`, the one
+Flash-Loans-Lean uses); elan fetches it on first use.
+
+```bash
+git clone https://github.com/EuclidProofs/euclid-lean-mcp && cd euclid-lean-mcp
+npm install       # also compiles the server into dist/
+npm test          # 16 end-to-end checks, about a minute
+npm run demo      # audits examples/toy-vault and prints the certificate
+```
+
+Claude Code:
+
+```bash
+claude mcp add euclid -- node /absolute/path/to/euclid-lean-mcp/dist/index.js
+```
+
+Claude Desktop, Cursor and other clients (`mcpServers` JSON):
+
+```json
+{
+  "mcpServers": {
+    "euclid": {
+      "command": "node",
+      "args": ["/absolute/path/to/euclid-lean-mcp/dist/index.js"],
+      "env": { "EUCLID_HOME": "/absolute/path/for/audit-workspaces" }
+    }
+  }
+}
+```
+
+`EUCLID_HOME` defaults to `~/euclid-audits`. Then ask the agent:
+
+> Verify the Solana program at ./programs/my-vault with Euclid.
+
+For goal-state inspection while proving, connect a Lean interaction server alongside this
+one (`lean-lsp-mcp`, or the experimental `lean-beam-mcp` bundled with this Lean toolchain) and point it at the
+audit workspace.
+
+## What a certificate does and does not establish
+
+**Checked by machine**
+
+1. Each statement is the catalog property applied to named constants of the model. The
+   agent cannot reword it: bindings must be plain identifiers, and the server generates
+   both `Challenge.lean` (statements) and `Solution.lean` (statement := the agent's proof).
+2. `lake comparator` rebuilds from a clean copy, confirms the two files state the same
+   theorems, checks that only `propext`, `Quot.sound` and `Classical.choice` are used, and
+   replays every proof through the kernel. With `paranoid` it also replays through the
+   other kernels bundled with Lean (lean4lean, nanoda and others).
+3. A proof forged with the kernel check switched off is rejected at that step, even though
+   `#print axioms` reports it as clean. (Tried during development: a forged "proof" of
+   FEE-01 for the example vault, which is in fact false, built without error and showed no
+   axioms; the comparator's kernel replay failed it.)
+
+**Not checked by machine**
+
+- **That the model matches the program.** The agent writes `Model.lean` by reading the
+  source. The certificate prints the model↔source map and every recorded assumption so a
+  human can review them; that review is the trust base. For pure-Rust math crates, Charon
+  + Aeneas extraction can replace hand modelling (see
+  `lean/solana-flash-guard/docs/SOLANA_AENEAS_INTEGRATION.md`); this server does not drive
+  that yet.
+- **That the catalog is complete.** Fifteen properties cover the flash-loan and accounting
+  classes in solana-flash-guard. Account validation, signer and PDA checks, CPI target
+  checks and upgrade authority are out of scope.
+- **NOT APPLICABLE and OPEN** verdicts are the agent's word, with a reason.
+- **The deployed binary.** Verdicts are about source as modelled, at the recorded commit.
+
+**Assurance levels shown in the certificate**
+
+| Status | Meaning |
+| --- | --- |
+| local check only | `submit` accepted it: type-checks, clean axioms. Not yet replayed from a clean build. |
+| kernel replay, unsandboxed | `certify` passed without bubblewrap (macOS, Windows, root, or no `bwrap`). |
+| kernel replay, sandboxed | `certify` passed inside lake comparator's sandbox (Linux, non-root, `bwrap`). |
+
+Every workspace ships `.github/workflows/euclid-certify.yml`, which runs the sandboxed
+judge on push. The same bubblewrap setup runs `lake check` sandboxed in
+Flash-Loans-Lean's CI; the comparator workflow itself has not been run yet.
+
+## Security of the server itself
+
+The server compiles Lean files written by the agent on your machine. A lint pass refuses
+to run Lean on sources containing `#eval`, `run_cmd`, `initialize`, macros, `import Lean`
+and similar, which removes the usual ways for Lean source to execute code at compile time.
+A lint is not a sandbox. Run the server with the same trust you give the agent itself,
+and rely on the sandboxed `certify` (Linux or CI) for anything you publish.
+
+## Tested
+
+On Linux x86-64 with Lean `4.37.0-nightly-2026-11-17`: the full flow, the paranoid
+kernels, and the cheating attempts in `test/e2e.mjs`. The sandboxed comparator path and
+macOS / Windows have not been exercised.
+
+## Layout
+
+```
+src/                 server (catalog.ts, core.ts, index.ts)
+guide/GUIDE.md       the method served by the `guide` tool
+lean/solana-flash-guard/    vendored proof library
+lean/euclid-obligations/    the catalog as Lean property schemas
+examples/toy-vault/  a small flawed vault, its model, proofs and certificate
+test/e2e.mjs         end-to-end test over stdio
+```
+
+## License
+
+MIT. `lean/solana-flash-guard` is MIT, © Solana Flash Guard Contributors.

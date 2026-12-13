@@ -1,0 +1,10 @@
+name = "euclid-obligations"
+version = "0.1.0"
+defaultTargets = ["Euclid"]
+
+[[require]]
+name = "solana-flash-guard"
+path = "../solana-flash-guard"
+
+[[lean_lib]]
+name = "Euclid"

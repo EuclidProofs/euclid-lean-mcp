@@ -1,0 +1,475 @@
+#!/usr/bin/env node
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { z } from "zod";
+import { CATALOG, byId } from "./catalog.js";
+import {
+  EUCLID_HOME, GUIDE_PATH, LAKE_MISSING, LEAN_DIR, VERSION, Workspace,
+  buildReport, buildStatement, certify, checkFile, initWorkspace, leanDef, resultKey, submit,
+} from "./core.js";
+
+const INSTRUCTIONS = `Euclid turns you into a Lean 4 verifier for Solana programs.
+Given a program's source, you model its arithmetic and state transitions in Lean, then prove or
+disprove a fixed catalog of security theorems (flash-loan safety, share inflation, rounding and
+fee bypass, oracle manipulation, same-slot sniping, CPI desync, …). The theorem statements are
+owned by this server; you supply only a model and proofs, and Lean's kernel judges them.
+
+Start by calling \`guide\`. Then: workspace_init → catalog → ws_write (Model.lean) → check →
+map_code → theorem → ws_write (Proofs.lean) → check → submit → certify → report.
+Never report a verdict that \`submit\` did not accept, and always say that verdicts are about the
+model, with the model↔source map and assumptions listed.`;
+
+const server = new McpServer({ name: "euclid-lean-mcp", version: VERSION }, { instructions: INSTRUCTIONS });
+
+type Content = { content: { type: "text"; text: string }[]; isError?: boolean };
+const text = (s: string): Content => ({ content: [{ type: "text", text: s }] });
+const fail = (s: string): Content => ({ content: [{ type: "text", text: s }], isError: true });
+const json = (o: unknown): Content => text(JSON.stringify(o, null, 2));
+
+async function guard(fn: () => Promise<Content> | Content): Promise<Content> {
+  try {
+    return await fn();
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// ---- current workspace -----------------------------------------------------------------
+
+const CURRENT = path.join(EUCLID_HOME, ".current");
+let current: string | undefined;
+function resolveWs(explicit?: string): Workspace {
+  let root = explicit;
+  if (root && !path.isAbsolute(root)) root = path.join(EUCLID_HOME, root);
+  root ??= current;
+  if (!root && fs.existsSync(CURRENT)) root = fs.readFileSync(CURRENT, "utf8").trim();
+  if (!root) throw new Error("No workspace yet. Call `workspace_init` first, or pass `workspace` (a name under the Euclid home, or an absolute path).");
+  const ws = new Workspace(root);
+  if (!ws.exists()) throw new Error(`${root} is not a Euclid workspace (no euclid.json).`);
+  return ws;
+}
+function setCurrent(root: string): void {
+  current = root;
+  fs.mkdirSync(EUCLID_HOME, { recursive: true });
+  fs.writeFileSync(CURRENT, root);
+}
+const wsArg = z.string().optional().describe("Workspace name or absolute path. Defaults to the most recently initialised workspace.");
+
+// ---- guide -----------------------------------------------------------------------------
+
+server.registerTool(
+  "guide",
+  {
+    title: "Read the verifier guide",
+    description:
+      "Returns the Euclid method: what a verdict means, the workflow, how to model Rust/Anchor code in Lean, the proof playbook for core Lean 4 (no Mathlib), known pitfalls, and what the judge rejects. Call this first.",
+    inputSchema: {
+      section: z.number().int().min(1).max(6).optional().describe("Return only this numbered section (1–6). Omit for the whole guide."),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  ({ section }) =>
+    guard(() => {
+      const g = fs.readFileSync(GUIDE_PATH, "utf8");
+      if (!section) return text(g);
+      const parts = g.split(/\n(?=## \d\. )/);
+      const hit = parts.find((p) => p.startsWith(`## ${section}. `));
+      return hit ? text(hit) : fail(`no section ${section}`);
+    }),
+);
+
+// ---- catalog ---------------------------------------------------------------------------
+
+server.registerTool(
+  "catalog",
+  {
+    title: "List the theorems to prove or disprove",
+    description:
+      "Lists every theorem in the Euclid catalog with its id, what it guards against, when it applies, and the model constants it needs. Go through all of them for each program: each must end as proved, disproved, open, or not applicable.",
+    inputSchema: {
+      group: z.enum(["bundle", "sanity", "invariant", "rounding", "shares", "oracle", "timing", "routing"]).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  ({ group }) =>
+    guard(() =>
+      json(
+        CATALOG.filter((e) => !group || e.group === group).map((e) => ({
+          id: e.id,
+          title: e.title,
+          group: e.group,
+          guards_against: e.exploitClasses,
+          applies_when: e.appliesWhen,
+          bind: e.params.map((p) => `${p.name} : ${p.type}`),
+          ...(e.instance ? { needs_instance: `${e.instance} State Action` } : {}),
+        })),
+      ),
+    ),
+);
+
+server.registerTool(
+  "theorem",
+  {
+    title: "Get one theorem in full",
+    description:
+      "Returns the exact Lean statement of a catalog theorem and of its refutation form, the parameters to bind, how to refute it, how to prove it, and which library files to read. With `bindings`, also returns the statement instantiated for your model, ready to paste as your theorem's type.",
+    inputSchema: {
+      id: z.string().describe('Catalog id, e.g. "RT-01".'),
+      bindings: z.record(z.string(), z.string()).optional().describe('Optional: parameter name → your Lean constant, e.g. {"valid":"Model.valid","roundTrip":"Model.depositThenWithdraw"}.'),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  ({ id, bindings }) =>
+    guard(() => {
+      const e = byId.get(id);
+      if (!e) return fail(`unknown id ${id}; known: ${CATALOG.map((c) => c.id).join(", ")}`);
+      const out: Record<string, unknown> = {
+        id: e.id,
+        title: e.title,
+        lean_name: `Euclid.Obligations.${e.lean}`,
+        property: leanDef(e.lean),
+        refutation_form: leanDef(`${e.lean}.Refuted`),
+        parameters: e.params,
+        ...(e.instance ? { needs_instance: `instance : ${e.instance} State Action, declared in Model*.lean` } : {}),
+        applies_when: e.appliesWhen,
+        how_to_refute: e.refuteHint,
+        how_to_prove: e.proveHint,
+        read: e.references,
+      };
+      if (bindings) {
+        const strip = (s: string) => s.replace(/_root_\./g, "");
+        out.your_theorem_types = {
+          to_prove: strip(buildStatement(e, bindings, false)),
+          to_disprove: strip(buildStatement(e, bindings, true)),
+        };
+      }
+      return json(out);
+    }),
+);
+
+// ---- library ---------------------------------------------------------------------------
+
+function libraryFiles(): string[] {
+  const out: string[] = [];
+  const walk = (rel: string) => {
+    for (const ent of fs.readdirSync(path.join(LEAN_DIR, rel), { withFileTypes: true })) {
+      const r = path.join(rel, ent.name);
+      if (ent.name === ".lake") continue;
+      if (ent.isDirectory()) walk(r);
+      else if (ent.name.endsWith(".lean") || ent.name.endsWith(".md")) out.push(r);
+    }
+  };
+  walk("");
+  return out.sort();
+}
+
+server.registerTool(
+  "library",
+  {
+    title: "Browse the proof library",
+    description:
+      "The bundled Lean library: exact fixed-point arithmetic lemmas, the flash-loan adversary framework, hostile environment models (stake pool, constant-product AMM, Pyth feed, token vault), ten worked exploit/fix modules, and the catalog definitions. `list` shows files, `read` returns a file (optionally a line range), `search` finds lemma names or text. Search before guessing a lemma name.",
+    inputSchema: {
+      action: z.enum(["list", "read", "search"]),
+      path: z.string().optional().describe("For read: a path from `list`, e.g. solana-flash-guard/SolanaFlashGuard/Core/FixedPoint.lean"),
+      from_line: z.number().int().min(1).optional(),
+      to_line: z.number().int().min(1).optional(),
+      query: z.string().optional().describe("For search: text or a JavaScript regular expression."),
+      declarations_only: z.boolean().optional().describe("For search: only match theorem/def/structure/instance lines."),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  ({ action, path: p, from_line, to_line, query, declarations_only }) =>
+    guard(() => {
+      if (action === "list") {
+        return text(
+          libraryFiles()
+            .map((f) => {
+              const m = /^# (.+)$/m.exec(fs.readFileSync(path.join(LEAN_DIR, f), "utf8"));
+              return `${f}${m ? `  —  ${m[1]}` : ""}`;
+            })
+            .join("\n"),
+        );
+      }
+      if (action === "read") {
+        if (!p) return fail("`path` is required for read");
+        const abs = path.resolve(LEAN_DIR, p);
+        if (!abs.startsWith(LEAN_DIR + path.sep) || !fs.existsSync(abs)) return fail(`no such library file: ${p}`);
+        const lines = fs.readFileSync(abs, "utf8").split("\n");
+        const a = (from_line ?? 1) - 1;
+        const b = Math.min(to_line ?? lines.length, lines.length);
+        return text(lines.slice(a, b).map((l, i) => `${String(a + i + 1).padStart(4)}  ${l}`).join("\n"));
+      }
+      if (!query) return fail("`query` is required for search");
+      let re: RegExp;
+      try {
+        re = new RegExp(query, "i");
+      } catch {
+        re = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      }
+      const hits: string[] = [];
+      for (const f of libraryFiles().filter((x) => x.endsWith(".lean"))) {
+        fs.readFileSync(path.join(LEAN_DIR, f), "utf8").split("\n").forEach((l, i) => {
+          if (declarations_only && !/^\s*(theorem|def|abbrev|structure|inductive|instance|class)\b/.test(l)) return;
+          if (re.test(l)) hits.push(`${f}:${i + 1}: ${l.trim()}`);
+        });
+      }
+      return text(hits.length ? hits.slice(0, 80).join("\n") + (hits.length > 80 ? `\n… ${hits.length - 80} more` : "") : "no matches");
+    }),
+);
+
+// ---- workspace -------------------------------------------------------------------------
+
+server.registerTool(
+  "workspace_init",
+  {
+    title: "Create an audit workspace",
+    description:
+      "Creates a self-contained Lean project for auditing one Solana program: the proof library, a pinned toolchain, empty Model.lean and Proofs.lean, and a CI workflow that re-judges the result. Builds the library once (about 10 s; the first ever run also downloads the Lean toolchain). The workspace becomes the default for later calls.",
+    inputSchema: {
+      name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/).describe("Short kebab-case name, e.g. toy-vault."),
+      target_path: z.string().optional().describe("Local path of the program source being audited."),
+      target_repo: z.string().optional().describe("Repository URL of the program."),
+      target_commit: z.string().optional().describe("Commit hash of the audited source."),
+      program_id: z.string().optional().describe("On-chain program id, if deployed."),
+      notes: z.string().optional(),
+      directory: z.string().optional().describe(`Absolute directory to create. Default: ${EUCLID_HOME}/<name>.`),
+    },
+  },
+  ({ name, target_path, target_repo, target_commit, program_id, notes, directory }) =>
+    guard(async () => {
+      const root = directory ?? path.join(EUCLID_HOME, name);
+      if (!path.isAbsolute(root)) return fail("`directory` must be absolute");
+      const { ws, build } = await initWorkspace(root, name, {
+        path: target_path, repo: target_repo, commit: target_commit, programId: program_id, notes,
+      });
+      setCurrent(ws.root);
+      if (build.missing) return fail(`Workspace created at ${ws.root}, but ${LAKE_MISSING}`);
+      if (build.code !== 0) {
+        return fail(`Workspace created at ${ws.root}, but the library build failed:\n${(build.stdout + build.stderr).slice(-2500)}`);
+      }
+      return text(
+        `Workspace ready at ${ws.root}\n` +
+          "Writable: Model.lean, Model/*.lean (definitions), Proofs.lean, Proofs/*.lean (proofs).\n" +
+          "Next: read the program source, then `catalog`, then write Model.lean with `ws_write` and run `check`.",
+      );
+    }),
+);
+
+server.registerTool(
+  "ws_write",
+  {
+    title: "Write a model or proof file",
+    description:
+      "Writes a Lean source file in the workspace. Only Model.lean, Model/*.lean, Proofs.lean and Proofs/*.lean are writable. Model.lean and Proofs.lean are the roots: if you add Model/Foo.lean, import it from Model.lean. Replaces the whole file. Returns lint findings immediately; run `check` to compile.",
+    inputSchema: { path: z.string().describe("e.g. Model.lean or Proofs/Rounding.lean"), content: z.string(), workspace: wsArg },
+  },
+  ({ path: p, content, workspace }) =>
+    guard(() => {
+      const ws = resolveWs(workspace);
+      const abs = ws.sourcePath(p);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content);
+      const lint = ws.lint().filter((h) => path.normalize(h.file) === path.normalize(p));
+      return text(
+        `Wrote ${p} (${content.split("\n").length} lines).` +
+          (lint.length ? `\nLint findings (these will block submit):\n${lint.map((h) => `  line ${h.line}: ${h.rule}`).join("\n")}` : ""),
+      );
+    }),
+);
+
+server.registerTool(
+  "ws_read",
+  {
+    title: "Read a workspace file",
+    description: "Returns a file from the workspace with line numbers (sources, Challenge.lean, Solution.lean, CERTIFICATE.md, euclid.json).",
+    inputSchema: { path: z.string(), workspace: wsArg },
+    annotations: { readOnlyHint: true },
+  },
+  ({ path: p, workspace }) =>
+    guard(() => {
+      const ws = resolveWs(workspace);
+      const abs = path.resolve(ws.root, p);
+      if (!abs.startsWith(ws.root + path.sep) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) return fail(`no such file in workspace: ${p}`);
+      return text(fs.readFileSync(abs, "utf8").split("\n").map((l, i) => `${String(i + 1).padStart(4)}  ${l}`).join("\n"));
+    }),
+);
+
+server.registerTool(
+  "check",
+  {
+    title: "Compile with Lean",
+    description:
+      "Type-checks workspace sources with Lean and returns errors with file, line, column and the unsolved goal. Sources must pass lint first. With no `path`, checks Model.lean then Proofs.lean (and everything they import). Use after every edit; iterate until there are no errors. Warnings about `sorry` mean the proof is unfinished.",
+    inputSchema: { path: z.string().optional().describe("A single source file to check, e.g. Proofs.lean."), workspace: wsArg },
+  },
+  ({ path: p, workspace }) =>
+    guard(async () => {
+      const ws = resolveWs(workspace);
+      const files = p ? [path.relative(ws.root, ws.sourcePath(p))] : ["Model.lean", "Proofs.lean"];
+      const lint = ws.lint();
+      if (lint.length) {
+        // Lint-clean sources are a precondition for running Lean on them at all.
+        return json({ ok: false, lint, note: "Lean was not run. Remove the listed constructs first (guide section 5)." });
+      }
+      const out: Record<string, unknown> = { lint };
+      let ok = true;
+      for (const f of files) {
+        if (!fs.existsSync(path.join(ws.root, f))) return fail(`${f} does not exist`);
+        const r = await checkFile(ws, f);
+        out[f] = {
+          ok: r.ok,
+          diagnostics: r.diagnostics.filter((d) => d.severity !== "information").slice(0, 25),
+          ...(r.note ? { note: r.note } : {}),
+        };
+        ok &&= r.ok;
+        if (!r.ok) break; // Proofs depends on Model
+      }
+      out.ok = ok;
+      return json(out);
+    }),
+);
+
+server.registerTool(
+  "map_code",
+  {
+    title: "Record how the model maps to the source",
+    description:
+      "Records one row of the model↔source map that goes into the certificate: which Lean definition mirrors which source lines, or an assumption you added, or something you left out. This map is the only evidence that the model matches the program, so record every definition and every assumption.",
+    inputSchema: {
+      lean: z.string().describe("Lean name, e.g. Model.mintedShares (or a short label for an assumption/omission)."),
+      kind: z.enum(["definition", "assumption", "omission"]),
+      source: z.string().describe("Source file, e.g. programs/vault/src/lib.rs. Empty string if none."),
+      lines: z.string().optional().describe('Line range, e.g. "21-27".'),
+      note: z.string().optional().describe("What was abstracted, assumed or omitted, and why it is safe or what it leaves unchecked."),
+      workspace: wsArg,
+    },
+  },
+  ({ lean, kind, source, lines, note, workspace }) =>
+    guard(() => {
+      const ws = resolveWs(workspace);
+      const s = ws.load();
+      s.mappings = s.mappings.filter((m) => !(m.lean === lean && m.kind === kind));
+      s.mappings.push({ lean, kind, source, lines, note });
+      ws.save(s);
+      return text(`Recorded ${kind} ${lean}. ${s.mappings.length} map entries so far.`);
+    }),
+);
+
+server.registerTool(
+  "submit",
+  {
+    title: "Submit a verdict for one theorem",
+    description:
+      "Records the verdict for a catalog theorem. For `proved` / `disproved`: you pass the model constants to bind and the name of your proof; the server writes the theorem statement itself, has Lean check that your proof has exactly that type, and rejects anything using sorry or non-standard axioms. For `open` / `not_applicable`: pass a reason. Use `label` when one theorem applies to several mechanisms (e.g. RT-01 for deposit/withdraw and again for swap).",
+    inputSchema: {
+      id: z.string().describe('Catalog id, e.g. "FEE-01".'),
+      verdict: z.enum(["proved", "disproved", "open", "not_applicable"]),
+      bindings: z.record(z.string(), z.string()).optional().describe("Parameter name → fully qualified Lean constant from Model*.lean (numbers allowed for Nat parameters)."),
+      proof: z.string().optional().describe("Fully qualified name of your theorem in Proofs*.lean. For `disproved` it must prove the `.Refuted` form."),
+      label: z.string().optional().describe("Distinguishes several instances of the same theorem: lowercase, digits, underscores."),
+      reason: z.string().optional().describe("Required for open / not_applicable."),
+      workspace: wsArg,
+    },
+  },
+  (input) => guard(async () => json(await submit(resolveWs(input.workspace), input))),
+);
+
+server.registerTool(
+  "certify",
+  {
+    title: "Judge all verdicts from a clean build",
+    description:
+      "Regenerates Challenge.lean (statements) and Solution.lean (pointers to your proofs), copies the workspace to a clean directory, and runs `lake comparator`: full rebuild, statement comparison, axiom check and kernel replay. Sandboxed when bubblewrap is available (Linux, non-root); otherwise unsandboxed and reported as such. Takes about 15–60 s. Run before `report`.",
+    inputSchema: {
+      paranoid: z.boolean().optional().describe("Also replay through the extra kernels bundled with Lean (lean4lean, nanoda, …). Slower."),
+      require_sandbox: z.boolean().optional().describe("Fail instead of falling back to an unsandboxed run."),
+      workspace: wsArg,
+    },
+  },
+  ({ paranoid, require_sandbox, workspace }) =>
+    guard(async () => json(await certify(resolveWs(workspace), { paranoid, requireSandbox: require_sandbox }))),
+);
+
+server.registerTool(
+  "status",
+  {
+    title: "Show audit progress",
+    description: "Shows the workspace's files, every verdict recorded so far, which are stale or uncertified, and which catalog theorems still have no verdict.",
+    inputSchema: { workspace: wsArg },
+    annotations: { readOnlyHint: true },
+  },
+  ({ workspace }) =>
+    guard(() => {
+      const ws = resolveWs(workspace);
+      const s = ws.load();
+      const hash = ws.sourcesHash();
+      const done = new Set(Object.values(s.results).map((r) => r.id));
+      return json({
+        workspace: ws.root,
+        target: s.target,
+        sources: ws.sources(),
+        verdicts: Object.values(s.results).map((r) => ({
+          theorem: resultKey(r.id, r.label),
+          verdict: r.verdict,
+          proof: r.proof,
+          state: r.verdict === "open" || r.verdict === "not_applicable"
+            ? "recorded"
+            : r.certified?.sourcesHash === hash ? "certified" : r.sourcesHash === hash ? "local check only" : "STALE: re-submit",
+        })),
+        no_verdict_yet: CATALOG.filter((e) => e.group !== "sanity" && !done.has(e.id)).map((e) => e.id),
+        map_entries: s.mappings.length,
+        last_certify: s.lastCertify ? { ...s.lastCertify, current: s.lastCertify.sourcesHash === hash } : null,
+      });
+    }),
+);
+
+server.registerTool(
+  "report",
+  {
+    title: "Write the certificate",
+    description:
+      "Writes CERTIFICATE.md and certificate.json in the workspace and returns the Markdown: disproved theorems with their witnesses first, then proved, model-sanity warnings, open, not applicable, catalog theorems never assessed, the model↔source map, assumptions, and how to reproduce. Relay it to the user without dropping the caveats.",
+    inputSchema: { workspace: wsArg },
+  },
+  ({ workspace }) =>
+    guard(() => {
+      const ws = resolveWs(workspace);
+      const { markdown, json: j } = buildReport(ws);
+      fs.writeFileSync(path.join(ws.root, "CERTIFICATE.md"), markdown + "\n");
+      fs.writeFileSync(path.join(ws.root, "certificate.json"), JSON.stringify(j, null, 2) + "\n");
+      return text(markdown);
+    }),
+);
+
+// ---- prompt ----------------------------------------------------------------------------
+
+server.registerPrompt(
+  "verify-solana-program",
+  {
+    title: "Verify a Solana program with Euclid",
+    description: "Runs the full Euclid workflow on a program and returns the certificate.",
+    argsSchema: { program: z.string().describe("Path or repository URL of the Solana program source.") },
+  },
+  ({ program }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text:
+            `Verify the Solana program at ${program} with the Euclid tools.\n` +
+            "1. Call `guide` and follow it exactly.\n" +
+            "2. Read the program's source. Create a workspace, model the program in Model.lean, and record the model↔source map with `map_code`.\n" +
+            "3. Go through every theorem in `catalog`. For each: try to disprove it first, then prove it, and `submit` a verdict (proved, disproved, open, or not_applicable with a reason).\n" +
+            "4. Run `certify`, then `report`.\n" +
+            "5. Give me the findings: disproved theorems first with their witness values and source lines, then what was proved and under which assumptions, then what is open or was not assessed.",
+        },
+      },
+    ],
+  }),
+);
+
+await server.connect(new StdioServerTransport());

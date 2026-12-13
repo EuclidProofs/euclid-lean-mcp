@@ -1,0 +1,14 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«solana-flash-guard»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../solana-flash-guard",
+   "copy": false,
+   "configFile": "lakefile.toml"}],
+ "name": "«euclid-obligations»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

@@ -1,0 +1,162 @@
+# Euclid verifier guide
+
+You are verifying a Solana program with Lean 4. This guide is the whole method. Read it
+once, then work through the tools in order.
+
+## 1. What a verdict means
+
+You will produce, for each theorem in the catalog that applies to the program, one of:
+
+| Verdict | Meaning | What backs it |
+| --- | --- | --- |
+| **PROVED** | The safety property holds for every input of the model. | Lean kernel accepts a proof of `P args`. |
+| **DISPROVED** | There is a concrete counterexample (an exploit witness). | Lean kernel accepts a proof of `P.Refuted args`; the library proves `P.Refuted → ¬ P`. |
+| **OPEN** | Applies, but you could neither prove nor refute it. | Nothing. Say so. |
+| **NOT APPLICABLE** | The program has no such mechanism. | Your stated reason only. |
+
+Every verdict is about **your Lean model**, not about the deployed bytes. The model is the
+one part no tool checks. So:
+
+- Model only what the source says. One Lean definition per Rust expression, with a
+  `map_code` entry pointing at the file and lines.
+- Never strengthen `valid` to make a proof go through unless the program enforces that
+  condition on-chain. If you add an assumption, name it in `map_code` as an assumption.
+- A DISPROVED verdict is a finding. Do not "fix" the model to remove it; report it. You
+  may *additionally* model a patched version under a separate label to show the fix works.
+
+## 2. Workflow
+
+1. `workspace_init` — creates a Lean project for this audit (name, path or repo of the
+   program, commit).
+2. Read the program source yourself. Find: state accounts, each instruction's arithmetic,
+   every externally writable input (token balances, stake-pool rates, AMM reserves,
+   oracle accounts, clock).
+3. `catalog` — list the theorems. For each one decide: applies / not applicable.
+4. `ws_write` `Model.lean` (and `Model/*.lean` if large). Definitions only.
+5. `check` until the model compiles. `map_code` each definition to source lines.
+6. For each applicable theorem: `theorem` (read the statement, the refutation form and the
+   hints), then **try to refute first** (section 4), then prove.
+7. `ws_write` proofs in `Proofs.lean`, `check`, then `submit` with the bindings and the
+   name of your proof. `submit` re-states the theorem itself; you only supply names.
+8. `certify` — reruns everything from a clean copy through `lake comparator` (kernel
+   replay, axiom check). Then `report`.
+
+If a Lean interaction server is also connected (`lean-lsp-mcp`, `lean-beam-mcp`), use it
+on the workspace for goal states and hover; this server's `check` already returns unsolved
+goals in its error messages.
+
+## 3. Modelling Rust in Lean
+
+| Rust | Lean | Note |
+| --- | --- | --- |
+| `u64` / `u128` amounts | `Nat` | `Nat` is unbounded. If an overflow *revert* matters to the property, model it: return the unchanged state when the bound is exceeded. |
+| `a * b / c` | `mulDivFloor a b c` | Floor. Returns 0 when `c = 0`; Rust panics. Guard or put `c > 0` in `valid` only if the program guarantees it. |
+| ceil division | `mulDivCeil a b c` | |
+| `a.saturating_sub(b)` | `a - b` | `Nat` subtraction truncates at 0. |
+| `a.checked_sub(b)?`, `a - b` (panics) | `if b ≤ a then … a - b … else s` | A revert is "state unchanged". Do not silently use truncating `-`. |
+| `require!(cond)` | `if cond then … else s` | Same: failed check = unchanged state. |
+| account state | `structure` | Include every field an instruction reads. |
+| instruction | constructor of an `inductive Action` + a case of `step : State → Action → State` | Give each action its `slot`. |
+| token balance of an ATA, stake-pool lamports, AMM reserves, oracle price | a field any action may change | Add explicit hostile actions (`donate`, `slash`, `swap`) — see `SolanaFlashGuard/Environments`. Never assume they "stay close". |
+| `Clock::get()?.slot`, epoch | `Slot`, `slotToEpoch` | |
+
+Reuse a library environment (`TokenVault`, `StakePool`, `ConstantProductAMM`, `PythFeed`)
+only if its formulas match the program's line for line. Otherwise write your own.
+
+Bundle theorems need a class instance for your `State` and `Action`:
+
+- **FL-01** needs `instance : AtomicSystem State Action` (`step`, `actionSlot`,
+  `protocolEquity`, `valid`). Actions take arbitrary amounts and nothing checks them
+  against an attacker balance, so every flash-loan size is covered without a budget.
+  This is the right level for most programs.
+- **FL-02** needs `instance : FlashLoanSystem State Action`, which adds `attackerWealth`
+  (wallet + positions − debt) and `withFlashLoan` (credits wallet and debt by `B`). Use
+  it only when actions really are capped by the attacker's balance. Never give it a
+  constant `attackerWealth`; submit FL-02 as not applicable instead.
+
+Submit the sanity theorems SAN-01…03 (same `label`) with every FL-01 / FL-02, proved or
+disproved. They show whether the model can express a loss at all, and the report prints
+the consequence.
+
+## 4. Proving and refuting (core Lean 4, no Mathlib)
+
+**Refute first.** Most real findings are small-number counterexamples. Pick tiny values
+(empty vault, 1 share, dust amounts, fee of 30 bps, a donation of 1000) and evaluate.
+A refutation is an anonymous-constructor term:
+
+```lean
+theorem fee_can_be_zero : FeeNeverZero.Refuted Model.valid Model.withdrawFee :=
+  ⟨{ totalAssets := 0, totalShares := 0, feeBps := 30 }, 100,
+   by unfold Model.valid; decide, by decide, by decide⟩
+```
+
+**Then prove.** The shapes that cover almost everything:
+
+- Division bounds: `mulDivFloor_le_of_mul_le (hc : c > 0) (h : a * b ≤ d * c) : mulDivFloor a b c ≤ d`
+  and `le_mulDivFloor_of_mul_le`. Turn every `/` goal into a `*` goal with these.
+- `mulDivFloor_mul_le a b c : mulDivFloor a b c * c ≤ a * b` — the one fact you always need.
+- Monotonicity: `mulDivFloor_mono_left`, `mulDivFloor_mono_mid`.
+- Round trips: `roundTrip_floor_le`. Fees: `feeCeil_pos`, `applyFeeFloor_le`,
+  `sub_feeCeil_le_applyFeeFloor`.
+- Bundles: prove a per-step fact, then lift with `equityNonDecreasing_of_step`,
+  `noAtomicExtraction_of_step`, `InvariantPreserved.bundle`, `RoundTripNoProfit.loop`.
+- `step` proofs: `cases a with | ctor … =>`, then `unfold step`, then
+  `by_cases h : <the if-condition>` and `simp only [h, ↓reduceIte]`. (A bare `split` after
+  `unfold` splits the outer `match` again, not the `if`.)
+
+Use `library` (action `search`) to find lemma names; do not guess them.
+
+**Tactics that work here:** `omega` (linear `Nat`/`Int`), `decide` (closed facts), `simp`,
+`simp only [...]`, `unfold`, `split`, `cases`, `induction … generalizing`, `rw`, `exact`,
+`apply`, `refine ⟨_, ?_⟩`, `obtain ⟨…⟩ := h`, `calc`. There is no `linarith`, `nlinarith`,
+`norm_num`, `ring` or `positivity`.
+
+**Pitfalls (each of these has cost a proof):**
+
+1. `omega` is linear. A product of two variables is an opaque atom. Expand with
+   `rw [Nat.mul_add]`, state commutations as `have : a * b = b * a := Nat.mul_comm _ _`,
+   bring in `mulDivFloor_mul_le`, then call `omega`.
+2. `omega` does not see through `Slot` / `Epoch`. Run `simp only [Slot] at *` first, or
+   use `Nat.lt_of_lt_of_le` directly.
+3. `decide` does not unfold your `def … : Prop`. Write `by unfold Model.valid; decide`,
+   or declare the predicate with `abbrev`.
+4. `if x == 0` (Bool) and `if x = 0` (Prop) simplify differently. Prefer `=` in models.
+   To discharge either: `have h : ¬ x = 0 := by omega; simp only [h, ↓reduceIte]`.
+5. `simp [mulDivFloor]` leaves constants like `BPS` folded; add `BPS`, `RATE_SCALE` to the
+   simp set, or close numeric goals with `decide` / `rfl`.
+6. To show two structures differ, project a field:
+   `intro h; have := congrArg St.field h; simp at this`.
+7. `Nat` subtraction: `a - b + b = a` needs `b ≤ a`. Get the bound first.
+8. An instruction called `initialize` may be a constructor (`| initialize (slot : Slot)`),
+   but refer to it as `.initialize` or `Action.initialize`; a bare `initialize` elsewhere
+   is rejected as the Lean command of that name.
+9. If a ∀-theorem resists for long, go back and search for a counterexample at the
+   boundary values. Unprovable goals are usually false.
+
+## 5. What the judge rejects
+
+`submit` and `certify` reject, with the reason:
+
+- `sorry`, `admit`, any `axiom`, `native_decide`, `unsafe`, `opaque`, `@[implemented_by]`,
+  `@[extern]`, `@[csimp]`
+- `macro`, `syntax`, `notation`, `infix`/`prefix`/`postfix`, `elab`, `#eval`, `run_cmd`,
+  `initialize`, `set_option` other than `maxHeartbeats`/`maxRecDepth`
+- imports outside `SolanaFlashGuard`, `Euclid`, `Model`, `Proofs`
+- declarations inside the `Euclid`, `EuclidCert` or `SolanaFlashGuard` namespaces
+- bindings or proof names that are not plain identifiers
+- any proof whose axioms go beyond `propext`, `Quot.sound`, `Classical.choice`
+
+Put definitions in `Model*`, proofs in `Proofs*`. Do not try to work around a rejection;
+fix the proof or record the theorem as OPEN.
+
+## 6. Reporting
+
+`report` writes `CERTIFICATE.md` and `certificate.json`. When you summarise for the user:
+
+- Lead with DISPROVED items: the property, the witness values, the source lines.
+- State plainly that PROVED means "for the model in `Model.lean`", and list every
+  assumption you recorded.
+- List OPEN and NOT APPLICABLE items with reasons. Never drop them.
+- If SAN-01 is disproved the bundle theorems are vacuous. If SAN-02 / SAN-03 is disproved
+  the matching bundle theorem holds trivially (nothing in the model moves the quantity);
+  say so, and say whether the model really contains every payout path.

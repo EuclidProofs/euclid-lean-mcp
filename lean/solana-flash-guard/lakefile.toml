@@ -1,0 +1,10 @@
+name = "solana-flash-guard"
+version = "0.1.0"
+defaultTargets = ["SolanaFlashGuard", "audit-axioms"]
+
+[[lean_lib]]
+name = "SolanaFlashGuard"
+
+[[lean_exe]]
+name = "audit-axioms"
+root = "AuditRunner"
