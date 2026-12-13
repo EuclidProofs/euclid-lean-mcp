@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CATALOG, CatalogEntry, SANITY_FOR, byId } from "./catalog.js";
+import { provenanceLine, type Resolution } from "./resolve.js";
 
 // ---------------------------------------------------------------------------------------
 // Locations
@@ -16,7 +17,7 @@ export const LEAN_DIR = path.join(PKG_ROOT, "lean");
 export const GUIDE_PATH = path.join(PKG_ROOT, "guide", "GUIDE.md");
 export const OBLIGATIONS_PATH = path.join(LEAN_DIR, "euclid-obligations", "Euclid", "Obligations.lean");
 export const EUCLID_HOME = process.env.EUCLID_HOME || path.join(os.homedir(), "euclid-audits");
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 /** Commit of EuclidProofs/Flash-Loans-Lean vendored under lean/solana-flash-guard. */
 export const LIBRARY_COMMIT = "244ada1";
 export const PERMITTED_AXIOMS = ["propext", "Quot.sound", "Classical.choice"];
@@ -292,7 +293,7 @@ export interface WsState {
   euclid: string;
   name: string;
   createdAt: string;
-  target: { path?: string; repo?: string; commit?: string; programId?: string; notes?: string };
+  target: { path?: string; repo?: string; commit?: string; programId?: string; notes?: string; provenance?: Resolution };
   mappings: Mapping[];
   results: Record<string, Result>;
   lastCertify?: {
@@ -796,7 +797,7 @@ function fileSha(p: string): string {
   return createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-export function buildReport(ws: Workspace): { markdown: string; json: unknown } {
+export function buildReport(ws: Workspace, deployment?: string): { markdown: string; json: unknown } {
   const state = ws.load();
   const hash = ws.sourcesHash();
   const results = Object.values(state.results);
@@ -845,6 +846,16 @@ export function buildReport(ws: Workspace): { markdown: string; json: unknown } 
   L.push(`| Target | ${state.target.repo ?? state.target.path ?? "(not recorded)"} |`);
   if (state.target.commit) L.push(`| Commit | \`${state.target.commit}\` |`);
   if (state.target.programId) L.push(`| Program id | \`${state.target.programId}\` |`);
+  const prov = state.target.provenance;
+  if (prov) {
+    L.push(`| Source ↔ deployed program | ${provenanceLine(prov)} |`);
+    if (prov.onChainHash) L.push(`| Deployed program hash | \`${prov.onChainHash}\` as of ${prov.checkedAt}${prov.isFrozen ? " (program is frozen: it cannot be upgraded)" : ""} |`);
+    if (deployment) L.push(`| Deployment check | ${deployment} |`);
+  } else if (state.target.programId) {
+    L.push("| Source ↔ deployed program | **Not established:** the program id was recorded but never resolved with `resolve_program`. |");
+  } else {
+    L.push("| Source ↔ deployed program | Not applicable: audit of local source, no program address given. |");
+  }
   L.push(`| Model + proofs hash | \`${hash.slice(0, 16)}…\` (sha256 over Model*.lean, Proofs*.lean) |`);
   L.push(`| Catalog | euclid-obligations ${VERSION}, \`${fileSha(OBLIGATIONS_PATH).slice(0, 16)}…\`; solana-flash-guard @ ${LIBRARY_COMMIT} |`);
   L.push(`| Permitted axioms | ${PERMITTED_AXIOMS.join(", ")} |`);
@@ -862,7 +873,10 @@ export function buildReport(ws: Workspace): { markdown: string; json: unknown } 
     "",
   );
   L.push(
-    "> Every verdict below is a statement about the Lean model in `Model*.lean`. Whether that model matches the program is established only by the source map at the end of this document, which no tool checks.",
+    "> Every verdict below is a statement about the Lean model in `Model*.lean`. Whether that model matches the source is established only by the source map at the end of this document, which no tool checks." +
+      (prov && prov.provenance !== "verified"
+        ? " Whether the source is the deployed program is " + (prov.provenance === "unmatched" ? "**not established** (unmatched source)." : "only partly established (no commit in the verification record).")
+        : ""),
     "",
   );
   const table = (title: string, rs: Result[], last: string) => {
@@ -910,6 +924,7 @@ export function buildReport(ws: Workspace): { markdown: string; json: unknown } 
     euclid: VERSION,
     name: state.name,
     target: state.target,
+    deploymentCheck: deployment ?? null,
     sourcesHash: hash,
     obligationsHash: fileSha(OBLIGATIONS_PATH),
     libraryCommit: LIBRARY_COMMIT,

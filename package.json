@@ -1,6 +1,6 @@
 {
   "name": "euclid-lean-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server that turns any agent into a Lean 4 verifier for Solana programs: a fixed theorem catalog, a hostile-environment proof library, and kernel-checked prove/disprove verdicts.",
   "license": "MIT",
   "type": "module",
@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "build": "tsc -p .",
-    "test": "node test/e2e.mjs",
+    "test": "node test/resolve.mjs && node test/e2e.mjs",
     "demo": "node examples/toy-vault/run.mjs",
     "prepack": "node -e \"for (const d of ['solana-flash-guard','euclid-obligations']) require('fs').rmSync('lean/'+d+'/.lake',{recursive:true,force:true})\"",
     "prepare": "npm run build"

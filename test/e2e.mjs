@@ -36,9 +36,9 @@ const call = async (name, args = {}) => {
 
 // --- discovery ---------------------------------------------------------------------------
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["catalog", "certify", "check", "guide", "library", "map_code", "report", "status", "submit", "theorem", "workspace_init", "ws_read", "ws_write"]);
+assert.deepEqual(tools, ["catalog", "certify", "check", "guide", "library", "map_code", "report", "resolve_program", "status", "submit", "theorem", "workspace_init", "ws_read", "ws_write"]);
 assert.equal((await client.listPrompts()).prompts[0].name, "verify-solana-program");
-step("13 tools and the prompt are listed");
+step("14 tools and the prompt are listed");
 
 assert.match((await call("guide")).text, /Refute first/);
 assert.match((await call("guide", { section: 5 })).text, /^## 5\. What the judge rejects/);

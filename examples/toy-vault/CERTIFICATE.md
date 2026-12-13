@@ -3,14 +3,15 @@
 | | |
 | --- | --- |
 | Target | examples/toy-vault/program/src/lib.rs |
+| Source ↔ deployed program | Not applicable: audit of local source, no program address given. |
 | Model + proofs hash | `fbd38119a09f870b…` (sha256 over Model*.lean, Proofs*.lean) |
-| Catalog | euclid-obligations 0.1.0, `1b937ceafed46b77…`; solana-flash-guard @ 244ada1 |
+| Catalog | euclid-obligations 0.2.0, `1b937ceafed46b77…`; solana-flash-guard @ 244ada1 |
 | Permitted axioms | propext, Quot.sound, Classical.choice |
-| Judge | `lake comparator` accepted, **not sandboxed**, 2026-12-13T22:56:48.645Z — Lean (version 4.37.0-nightly-2026-11-17, x86_64-unknown-linux-gnu, commit 55069db87ef1cff027fd59149f022e63d6c5f1cf, Release) |
+| Judge | `lake comparator` accepted, **not sandboxed**, 2026-12-13T23:27:10.132Z — Lean (version 4.37.0-nightly-2026-11-17, x86_64-unknown-linux-gnu, commit 55069db87ef1cff027fd59149f022e63d6c5f1cf, Release) |
 
 **Summary:** 3 disproved, 2 proved, 4 open, 7 not applicable, 0 of 15 catalog theorems not assessed.
 
-> Every verdict below is a statement about the Lean model in `Model*.lean`. Whether that model matches the program is established only by the source map at the end of this document, which no tool checks.
+> Every verdict below is a statement about the Lean model in `Model*.lean`. Whether that model matches the source is established only by the source map at the end of this document, which no tool checks.
 
 ## Disproved — exploit witnesses
 

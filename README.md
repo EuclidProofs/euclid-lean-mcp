@@ -17,6 +17,7 @@ Built on [`solana-flash-guard`](https://github.com/EuclidProofs/Flash-Loans-Lean
 | `guide` | The method: workflow, Rust→Lean modelling rules, proof playbook for core Lean (no Mathlib), tested pitfalls, what the judge rejects. |
 | `catalog`, `theorem` | The 15 security theorems and 3 model-sanity theorems, with exact Lean statements, refutation forms, hints and references. |
 | `library` | Browse and search the proof library: fixed-point lemmas, the flash-loan adversary, hostile stake-pool / AMM / oracle / vault models, ten worked exploit modules. |
+| `resolve_program` | From a mainnet program address to its source, through Solana verified builds, with a stated level of confidence that the source is the deployed program. |
 | `workspace_init`, `ws_write`, `ws_read`, `check` | A self-contained Lean project per audit, with compile errors returned as file / line / goal. |
 | `map_code` | The model↔source map and the list of assumptions that go into the certificate. |
 | `submit` | Records a verdict. The server writes the theorem statement; the agent supplies only model constants and a proof name. |
@@ -50,6 +51,28 @@ Each property `P` is a Lean definition in
 with a constructive `P.Refuted` and a proved lemma `P.Refuted → ¬ P`. So DISPROVED is a
 kernel-checked negation, not an opinion.
 
+## Starting from a program address
+
+> Verify the Solana program `<address>` with Euclid.
+
+`resolve_program` asks the [OtterSec verify API](https://verify.osec.io) what it knows
+about the address and answers in one of four ways:
+
+| Outcome | When | What the certificate says |
+| --- | --- | --- |
+| **verified** | A verified build exists with a recorded commit | This source at this commit matches the deployed program. |
+| **verified, unpinned** | A verified build exists, no commit recorded | The repository matches; the audited commit is its head at resolution time and may be newer. |
+| **unmatched** | No verified build, and the user names a public repository | Nothing shows the source is the deployed program. |
+| **not resolved** | No verified build and no repository, or the program is closed | No audit. Closed-source programs cannot be verified: the method needs source to model. |
+
+The certificate pins the deployed program's hash. `report` with `check_deployment` asks
+again and states whether the program has changed since; a frozen program cannot change.
+
+What this relies on: the verify API's answer is trusted, not re-derived. To check it
+yourself, rebuild with `solana-verify verify-from-repo`. Repository URLs are treated as
+untrusted input: https only, known code hosts only (`EUCLID_REPO_HOSTS`), no submodules,
+no hooks. Mainnet only.
+
 ## Install
 
 Requirements: Node 20+, and Lean 4 through [elan](https://lean-lang.org/install/). Each
@@ -59,7 +82,7 @@ Flash-Loans-Lean uses); elan fetches it on first use.
 ```bash
 git clone https://github.com/EuclidProofs/euclid-lean-mcp && cd euclid-lean-mcp
 npm install       # also compiles the server into dist/
-npm test          # 16 end-to-end checks, about a minute
+npm test          # resolution checks + 16 end-to-end checks, about a minute
 npm run demo      # audits examples/toy-vault and prints the certificate
 ```
 
@@ -119,7 +142,8 @@ audit workspace.
   classes in solana-flash-guard. Account validation, signer and PDA checks, CPI target
   checks and upgrade authority are out of scope.
 - **NOT APPLICABLE and OPEN** verdicts are the agent's word, with a reason.
-- **The deployed binary.** Verdicts are about source as modelled, at the recorded commit.
+- **The deployed binary**, unless the audit started from an address with a verified
+  build. Otherwise verdicts are about source as modelled, at the recorded commit.
 
 **Assurance levels shown in the certificate**
 
@@ -147,15 +171,20 @@ On Linux x86-64 with Lean `4.37.0-nightly-2026-11-17`: the full flow, the parano
 kernels, and the cheating attempts in `test/e2e.mjs`. The sandboxed comparator path and
 macOS / Windows have not been exercised.
 
+Address resolution is tested against a local stand-in for the verify API that returns
+the response shape the real service gives (`test/resolve.mjs`); cloning is tested against
+GitHub when `EUCLID_TEST_NETWORK=1`. It has not been run against the live verify API.
+
 ## Layout
 
 ```
-src/                 server (catalog.ts, core.ts, index.ts)
+src/                 server (catalog.ts, core.ts, resolve.ts, index.ts)
 guide/GUIDE.md       the method served by the `guide` tool
 lean/solana-flash-guard/    vendored proof library
 lean/euclid-obligations/    the catalog as Lean property schemas
 examples/toy-vault/  a small flawed vault, its model, proofs and certificate
 test/e2e.mjs         end-to-end test over stdio
+test/resolve.mjs     address-resolution tests against a stand-in verify API
 ```
 
 ## License
