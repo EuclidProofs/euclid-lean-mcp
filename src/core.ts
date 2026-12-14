@@ -21,6 +21,11 @@ export const VERSION = "0.2.1";
 /** Commit of EuclidProofs/Flash-Loans-Lean vendored under lean/solana-flash-guard. */
 export const LIBRARY_COMMIT = "244ada1";
 export const PERMITTED_AXIOMS = ["propext", "Quot.sound", "Classical.choice"];
+export const DEFAULT_DOCKER_IMAGE = "ghcr.io/euclidproofs/euclid-lean-certifier:nightly-2026-11-17";
+
+function euclidHome(): string {
+  return process.env.EUCLID_HOME || EUCLID_HOME;
+}
 
 // ---------------------------------------------------------------------------------------
 // Process helpers
@@ -270,10 +275,26 @@ export function parseDiagnostics(output: string, root: string): Diagnostic[] {
   const diags: Diagnostic[] = [];
   const lines = output.split("\n");
   let pending: Diagnostic | undefined;
+  let realRoot = root;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    /* keep root as-is */
+  }
   const relFile = (f: unknown): string => {
     if (typeof f !== "string" || !f.trim()) return "";
     const abs = path.isAbsolute(f) ? f : path.resolve(root, f);
-    return path.relative(root, abs);
+    let realAbs = abs;
+    try {
+      realAbs = fs.realpathSync(abs);
+    } catch {
+      try {
+        realAbs = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs));
+      } catch {
+        /* keep abs as-is */
+      }
+    }
+    return path.relative(realRoot, realAbs);
   };
   const flush = () => {
     if (pending) diags.push({ ...pending, message: clip(pending.message.trimEnd()) });
@@ -343,6 +364,34 @@ export interface Mapping {
   note?: string;
 }
 
+export interface SnapshotRecord {
+  name: string;
+  at: string;
+  sourcesHash: string;
+  note?: string;
+  certified: boolean;
+  counts: {
+    proved: number;
+    disproved: number;
+    open: number;
+    not_applicable: number;
+    unassessed: number;
+  };
+  verdicts: Record<string, string>;
+}
+
+export interface DiffCheckRecord {
+  at: string;
+  sourcesHash: string;
+  modelHash?: string;
+  ok: boolean;
+  total: number;
+  matched: number;
+  mismatched: number;
+  rust_compiled: boolean;
+  labels: string[];
+}
+
 export interface WsState {
   euclid: string;
   name: string;
@@ -350,6 +399,8 @@ export interface WsState {
   target: { path?: string; repo?: string; commit?: string; programId?: string; notes?: string; provenance?: Resolution };
   mappings: Mapping[];
   results: Record<string, Result>;
+  snapshots?: SnapshotRecord[];
+  diffChecks?: DiffCheckRecord[];
   lastCertify?: {
     at: string;
     judgement: string;
@@ -360,6 +411,8 @@ export interface WsState {
     lean: string;
   };
 }
+
+export type WorkspaceState = WsState;
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_'!?]*(\.[A-Za-z_][A-Za-z0-9_'!?]*)*$/;
 const LABEL = /^[a-z][a-z0-9_]{0,31}$/;
@@ -436,6 +489,17 @@ export class Workspace {
   sourcesHash(): string {
     const h = createHash("sha256");
     for (const rel of this.sources()) {
+      h.update(rel + "\0");
+      h.update(fs.readFileSync(path.join(this.root, rel)));
+      h.update("\0");
+    }
+    return h.digest("hex");
+  }
+
+  /** sha256 over Model*.lean sources only (used for diff_check freshness). */
+  modelHash(): string {
+    const h = createHash("sha256");
+    for (const rel of this.sources().filter((r) => this.roleOf(r) === "model")) {
       h.update(rel + "\0");
       h.update(fs.readFileSync(path.join(this.root, rel)));
       h.update("\0");
@@ -541,6 +605,44 @@ jobs:
         run: lake comparator
 `;
 
+export function oleanCacheHash(): string {
+  const h = createHash("sha256");
+  h.update(`${process.platform}/${process.arch}\0`);
+  const toolchain = path.join(LEAN_DIR, "euclid-obligations", "lean-toolchain");
+  if (fs.existsSync(toolchain)) {
+    h.update("lean-toolchain\0");
+    h.update(fs.readFileSync(toolchain));
+    h.update("\0");
+  }
+  const hashTree = (baseDir: string, prefix: string) => {
+    const files: string[] = [];
+    const walk = (rel: string) => {
+      const abs = path.join(baseDir, rel);
+      if (!fs.existsSync(abs)) return;
+      for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+        const r = path.join(rel, ent.name);
+        if (skipBuild(r)) continue;
+        if (ent.isDirectory()) walk(r);
+        else if (ent.isFile()) files.push(r);
+      }
+    };
+    walk("");
+    files.sort();
+    for (const rel of files) {
+      h.update(`${prefix}/${rel.split(path.sep).join("/")}\0`);
+      h.update(fs.readFileSync(path.join(baseDir, rel)));
+      h.update("\0");
+    }
+  };
+  hashTree(path.join(LEAN_DIR, "solana-flash-guard"), "solana-flash-guard");
+  hashTree(path.join(LEAN_DIR, "euclid-obligations"), "euclid-obligations");
+  return h.digest("hex").slice(0, 24);
+}
+
+export function oleanCacheDir(): string {
+  return path.join(euclidHome(), ".olean-cache", oleanCacheHash());
+}
+
 export async function initWorkspace(
   root: string,
   name: string,
@@ -559,16 +661,46 @@ export async function initWorkspace(
     fs.writeFileSync(path.join(root, "lakefile.toml"), LAKEFILE(`audit-${name}`));
     fs.writeFileSync(path.join(root, "Model.lean"), MODEL_SKELETON);
     fs.writeFileSync(path.join(root, "Proofs.lean"), PROOFS_SKELETON);
-    fs.writeFileSync(path.join(root, ".gitignore"), ".lake/\nEuclidTmp_*.lean\n");
+    fs.writeFileSync(path.join(root, ".gitignore"), ".lake/\nEuclidTmp_*.lean\n.euclid_*.lean\n");
     fs.mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
     fs.writeFileSync(path.join(root, ".github", "workflows", "euclid-certify.yml"), CI_WORKFLOW);
     const ws = new Workspace(root);
     ws.save({ euclid: VERSION, name, createdAt: new Date().toISOString(), target, mappings: [], results: {} });
+
+    // Seed pre-warmed .olean build artifacts if available for this exact library+toolchain hash.
+    const cacheDir = oleanCacheDir();
+    const sfgCache = path.join(cacheDir, "solana-flash-guard");
+    const obCache = path.join(cacheDir, "euclid-obligations");
+    if (fs.existsSync(sfgCache) && fs.existsSync(obCache)) {
+      try {
+        copyDir(sfgCache, path.join(root, "deps", "solana-flash-guard", ".lake", "build"), () => false);
+        copyDir(obCache, path.join(root, "deps", "euclid-obligations", ".lake", "build"), () => false);
+      } catch {
+        // Corrupted or partial cache: let lake rebuild cleanly.
+      }
+    }
+
     // Build the library once so later checks take seconds; this also writes lake-manifest.json.
     const build = await serial(() => run("lake", ["build", "Euclid", "Model", "Proofs"], root, 600_000));
     if (build.missing || build.timedOut || build.code !== 0) {
       if (!existedBefore) fs.rmSync(root, { recursive: true, force: true });
       else for (const ent of fs.readdirSync(root)) fs.rmSync(path.join(root, ent), { recursive: true, force: true });
+    } else if (!fs.existsSync(cacheDir)) {
+      // Populate .olean cache atomically (stage then rename) so subsequent workspaces start near-instantly.
+      const sfgBuilt = path.join(root, "deps", "solana-flash-guard", ".lake", "build");
+      const obBuilt = path.join(root, "deps", "euclid-obligations", ".lake", "build");
+      if (fs.existsSync(sfgBuilt) && fs.existsSync(obBuilt)) {
+        const cacheParent = path.dirname(cacheDir);
+        const stage = path.join(cacheParent, `.tmp-${randomBytes(6).toString("hex")}`);
+        try {
+          fs.mkdirSync(cacheParent, { recursive: true });
+          copyDir(sfgBuilt, path.join(stage, "solana-flash-guard"), () => false);
+          copyDir(obBuilt, path.join(stage, "euclid-obligations"), () => false);
+          fs.renameSync(stage, cacheDir);
+        } catch {
+          fs.rmSync(stage, { recursive: true, force: true });
+        }
+      }
     }
     return { ws, build };
   } catch (e) {
@@ -591,6 +723,214 @@ export async function checkFile(ws: Workspace, rel: string): Promise<{ ok: boole
   const ok = r.code === 0 && errors.length === 0;
   const note = !ok && errors.length === 0 ? clip(r.stdout + r.stderr, 2000) : undefined;
   return { ok, diagnostics, note };
+}
+
+export interface GoalAtResult {
+  ok: boolean;
+  file: string;
+  line: number;
+  goals: string[];
+  diagnostics: Diagnostic[];
+  lint?: LintHit[];
+  note?: string;
+}
+
+export async function goalAt(ws: Workspace, file: string, line: number, col?: number): Promise<GoalAtResult> {
+  const abs = ws.sourcePath(file);
+  const rel = path.relative(ws.root, abs);
+  const blocking = ws.lint().filter((h) => !h.unfinished);
+  if (blocking.length) {
+    return {
+      ok: false,
+      file: rel,
+      line,
+      goals: [],
+      diagnostics: [],
+      lint: blocking,
+      note: "Lean was not run. Remove the listed blocking lint constructs first (guide section 5).",
+    };
+  }
+  if (!fs.existsSync(abs)) {
+    throw new Error(`${rel} does not exist`);
+  }
+  const src = fs.readFileSync(abs, "utf8");
+  const lines = src.split("\n");
+  if (!Number.isInteger(line) || line < 1 || line > lines.length) {
+    throw new Error(`line ${line} is out of range (1..${lines.length}) for ${rel}`);
+  }
+
+  const idx = line - 1;
+  const targetLine = lines[idx];
+  const strippedLine = stripLean(targetLine);
+  const sorryMatches = [...strippedLine.matchAll(/\bsorry\b/g)];
+
+  let modifiedLines: string[];
+  let insertedBefore = false;
+  if (sorryMatches.length > 0) {
+    let chosen = sorryMatches[0];
+    if (col !== undefined && sorryMatches.length > 1) {
+      const targetCol = Math.max(0, col - 1);
+      chosen = sorryMatches.reduce((best, m) =>
+        Math.abs(m.index! - targetCol) < Math.abs(best.index! - targetCol) ? m : best,
+      );
+    }
+    const pos = chosen.index!;
+    const before = targetLine.slice(0, pos);
+    const after = targetLine.slice(pos + "sorry".length);
+    const replacement = /:=[ \t]*$/.test(strippedLine.slice(0, pos)) ? "by trace_state; sorry" : "trace_state; sorry";
+    modifiedLines = [...lines];
+    modifiedLines[idx] = before + replacement + after;
+  } else {
+    let indent = /^([ \t]*)/.exec(targetLine)?.[1] ?? "";
+    if (targetLine.trim() === "") {
+      const neighbor = lines.slice(idx + 1).find((l) => l.trim() !== "") ?? lines.slice(0, idx).reverse().find((l) => l.trim() !== "");
+      if (neighbor) indent = /^([ \t]*)/.exec(neighbor)?.[1] ?? "";
+    }
+    modifiedLines = [...lines.slice(0, idx), `${indent}trace_state`, ...lines.slice(idx)];
+    insertedBefore = true;
+  }
+
+  const tmpFile = `.euclid_goal_${randomBytes(6).toString("hex")}.lean`;
+  const tmpAbs = path.join(ws.root, tmpFile);
+  fs.writeFileSync(tmpAbs, modifiedLines.join("\n"));
+  try {
+    const r = await serial(() => run("lake", ["lean", tmpFile, "--", "--json"], ws.root, 120_000));
+    if (r.missing) return { ok: false, file: rel, line, goals: [], diagnostics: [], note: LAKE_MISSING };
+    if (r.timedOut) return { ok: false, file: rel, line, goals: [], diagnostics: [], note: "timed out after 120 s" };
+    const rawDiags = parseDiagnostics(r.stdout + "\n" + r.stderr, ws.root);
+    const goals: string[] = [];
+    const diagnostics: Diagnostic[] = [];
+    for (const d of rawDiags) {
+      const isTmp = !d.file || d.file === tmpFile || path.basename(d.file) === tmpFile;
+      if (isTmp && d.severity === "information" && (d.message.includes("⊢") || d.message.includes("no goals"))) {
+        goals.push(d.message);
+        continue;
+      }
+      if (d.severity === "error") {
+        diagnostics.push({
+          ...d,
+          file: isTmp ? rel : d.file,
+          line: isTmp && insertedBefore && d.line > line ? d.line - 1 : d.line,
+        });
+      }
+    }
+    const ok = goals.length > 0 || (r.code === 0 && diagnostics.length === 0);
+    const note =
+      goals.length === 0
+        ? diagnostics.length > 0
+          ? "No tactic goal was captured at this line; see diagnostics (check that the line is inside a `by` tactic block or on a `sorry`)."
+          : r.code !== 0
+            ? clip(r.stdout + r.stderr, 2000)
+            : "No active tactic goal at this line (line may be outside a tactic block)."
+        : undefined;
+    return { ok, file: rel, line, goals, diagnostics: diagnostics.slice(0, 25), ...(note ? { note } : {}) };
+  } finally {
+    fs.rmSync(tmpAbs, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Snapshots (before/after audit progression)
+// ---------------------------------------------------------------------------------------
+
+const SNAPSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function computeSnapshot(ws: Workspace, state: WsState, name: string, note?: string): SnapshotRecord {
+  const hash = ws.sourcesHash();
+  const results = Object.values(state.results);
+  const coreResults = results.filter((r) => byId.get(r.id)?.group !== "sanity");
+  const assessed = new Set(results.map((r) => r.id));
+  const coreCatalog = CATALOG.filter((e) => e.group !== "sanity");
+  const verdicts: Record<string, string> = {};
+  for (const r of [...results].sort((a, b) => resultKey(a.id, a.label).localeCompare(resultKey(b.id, b.label)))) {
+    verdicts[resultKey(r.id, r.label)] = r.verdict;
+  }
+  const lc = state.lastCertify;
+  const certified = !!(lc && lc.sourcesHash === hash && lc.judgement === "accepted");
+  return {
+    name,
+    at: new Date().toISOString(),
+    sourcesHash: hash,
+    ...(note?.trim() ? { note: note.trim() } : {}),
+    certified,
+    counts: {
+      proved: coreResults.filter((r) => r.verdict === "proved").length,
+      disproved: coreResults.filter((r) => r.verdict === "disproved").length,
+      open: coreResults.filter((r) => r.verdict === "open").length,
+      not_applicable: coreResults.filter((r) => r.verdict === "not_applicable").length,
+      unassessed: coreCatalog.filter((e) => !assessed.has(e.id)).length,
+    },
+    verdicts,
+  };
+}
+
+export function saveSnapshot(ws: Workspace, name: string, note?: string): SnapshotRecord {
+  const trimmed = name.trim();
+  if (!SNAPSHOT_NAME.test(trimmed)) {
+    throw new Error("snapshot `name` must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+  }
+  let saved!: SnapshotRecord;
+  ws.update((state) => {
+    saved = computeSnapshot(ws, state, trimmed, note);
+    state.snapshots ??= [];
+    const idx = state.snapshots.findIndex((s) => s.name === trimmed);
+    if (idx >= 0) state.snapshots[idx] = saved;
+    else state.snapshots.push(saved);
+  });
+  return saved;
+}
+
+export interface SnapshotComparison {
+  from: SnapshotRecord;
+  to: SnapshotRecord;
+  fixed: string[];
+  regressed: string[];
+  newly_proved: string[];
+  newly_disproved: string[];
+  still_disproved: string[];
+  summary: string;
+}
+
+export function compareSnapshots(ws: Workspace, fromName: string, toName?: string): SnapshotComparison {
+  const state = ws.load();
+  const snaps = state.snapshots ?? [];
+  const from = snaps.find((s) => s.name === fromName);
+  if (!from) {
+    throw new Error(`unknown snapshot "${fromName}". Saved: ${snaps.map((s) => s.name).join(", ") || "(none)"}`);
+  }
+  let to: SnapshotRecord;
+  if (toName !== undefined) {
+    const found = snaps.find((s) => s.name === toName);
+    if (!found) {
+      throw new Error(`unknown snapshot "${toName}". Saved: ${snaps.map((s) => s.name).join(", ") || "(none)"}`);
+    }
+    to = found;
+  } else {
+    to = computeSnapshot(ws, state, "(current)");
+  }
+
+  const keys = [...new Set([...Object.keys(from.verdicts), ...Object.keys(to.verdicts)])].sort();
+  const fixed: string[] = [];
+  const regressed: string[] = [];
+  const newly_proved: string[] = [];
+  const newly_disproved: string[] = [];
+  const still_disproved: string[] = [];
+
+  for (const k of keys) {
+    const fv = from.verdicts[k];
+    const tv = to.verdicts[k];
+    if (fv === "disproved" && tv === "proved") fixed.push(k);
+    else if (fv === "proved" && tv !== "proved") regressed.push(k);
+    else if (fv === "disproved" && tv === "disproved") still_disproved.push(k);
+    else if (fv !== "proved" && fv !== "disproved" && tv === "proved") newly_proved.push(k);
+    else if (fv !== "proved" && fv !== "disproved" && tv === "disproved") newly_disproved.push(k);
+  }
+
+  const summary =
+    `${from.name} → ${to.name}: ${fixed.length} fixed, ${regressed.length} regressed, ` +
+    `${newly_proved.length} newly proved, ${newly_disproved.length} newly disproved, ${still_disproved.length} still disproved.`;
+
+  return { from, to, fixed, regressed, newly_proved, newly_disproved, still_disproved, summary };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -816,7 +1156,29 @@ export function writeChallenge(ws: Workspace, state: WsState): string[] {
   return names;
 }
 
-export async function certify(ws: Workspace, opts: { paranoid?: boolean; requireSandbox?: boolean }): Promise<CertifyOutcome> {
+export function buildDockerCertifyArgs(tmpDir: string, image: string, paranoid = false): string[] {
+  const args = [
+    "run",
+    "--rm",
+    "--network=none",
+    "--cap-add=SYS_ADMIN",
+    "-v",
+    `${tmpDir}:/work`,
+    "-w",
+    "/work",
+    image,
+    "lake",
+    "comparator",
+    "--json",
+  ];
+  if (paranoid) args.push("--paranoid");
+  return args;
+}
+
+export async function certify(
+  ws: Workspace,
+  opts: { paranoid?: boolean; requireSandbox?: boolean; useDocker?: boolean; dockerImage?: string },
+): Promise<CertifyOutcome> {
   const initialState = ws.load();
   const lint = ws.lint();
   if (lint.length) {
@@ -825,21 +1187,42 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
   const hasResolved = Object.values(initialState.results).some((r) => r.verdict === "proved" || r.verdict === "disproved");
   if (!hasResolved) return { accepted: false, message: "No PROVED or DISPROVED verdicts to certify yet. Use `submit` first." };
 
-  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-  const sandbox = !isRoot && (await haveBwrap());
-  if (!sandbox && opts.requireSandbox) {
-    return {
-      accepted: false,
-      message: "A sandboxed run was required but is not possible here (needs Linux, `bwrap` on PATH, and a non-root user). Push the workspace and let the bundled GitHub workflow run `lake comparator`.",
-    };
-  }
+  const useDocker = !!opts.useDocker;
+  const dockerImage = opts.dockerImage?.trim() || DEFAULT_DOCKER_IMAGE;
 
-  if (!fs.existsSync(path.join(ws.root, "lake-manifest.json"))) {
-    const b = await serial(() => run("lake", ["build", "Model"], ws.root, 600_000));
-    if (b.missing) return { accepted: false, message: LAKE_MISSING };
+  let sandbox = false;
+  if (useDocker) {
+    const dockerCheck = await run("docker", ["info"], os.tmpdir(), 10_000);
+    if (dockerCheck.missing || dockerCheck.code !== 0) {
+      return {
+        accepted: false,
+        sandboxed: false,
+        message:
+          "Docker is not installed or running. Start the Docker daemon to run sandboxed certification with `use_docker: true`, " +
+          "or omit `use_docker` to run local `lake comparator`.",
+        detail: dockerCheck.missing
+          ? "docker binary not found on PATH"
+          : clipTail((dockerCheck.stderr || dockerCheck.stdout).trim(), 1000),
+      };
+    }
+    sandbox = true;
   } else {
-    const probe = await run("lake", ["--version"], ws.root, 10_000);
-    if (probe.missing) return { accepted: false, message: LAKE_MISSING };
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    sandbox = !isRoot && (await haveBwrap());
+    if (!sandbox && opts.requireSandbox) {
+      return {
+        accepted: false,
+        message: "A sandboxed run was required but is not possible here (needs Linux, `bwrap` on PATH, and a non-root user — or pass `use_docker: true`). Push the workspace and let the bundled GitHub workflow run `lake comparator`.",
+      };
+    }
+
+    if (!fs.existsSync(path.join(ws.root, "lake-manifest.json"))) {
+      const b = await serial(() => run("lake", ["build", "Model"], ws.root, 600_000));
+      if (b.missing) return { accepted: false, message: LAKE_MISSING };
+    } else {
+      const probe = await run("lake", ["--version"], ws.root, 10_000);
+      if (probe.missing) return { accepted: false, message: LAKE_MISSING };
+    }
   }
 
   const hashBefore = ws.sourcesHash();
@@ -849,18 +1232,35 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
   // Comparator assumes a clean build: judge a fresh copy without any .lake directory.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "euclid-certify-"));
   try {
-    copyDir(ws.root, tmp, (rel) => skipBuild(rel) || rel.startsWith("EuclidTmp_"));
-    const args = ["comparator", "--json"];
-    if (!sandbox) args.push("--inadvisably-no-sandbox");
-    if (opts.paranoid) args.push("--paranoid");
-    const r = await serial(() => run("lake", args, tmp, 1_200_000));
-    if (r.missing) return { accepted: false, message: LAKE_MISSING };
-    if (r.timedOut) return { accepted: false, message: "lake comparator timed out after 20 minutes." };
+    copyDir(ws.root, tmp, (rel) => skipBuild(rel) || rel.startsWith("EuclidTmp_") || rel.startsWith(".euclid_"));
+    let r: RunResult;
+    if (useDocker) {
+      const args = buildDockerCertifyArgs(tmp, dockerImage, !!opts.paranoid);
+      r = await serial(() => run("docker", args, tmp, 1_200_000));
+      if (r.missing) {
+        return {
+          accepted: false,
+          sandboxed: false,
+          message: "Docker is not installed or running.",
+        };
+      }
+      if (r.timedOut) return { accepted: false, sandboxed: false, message: "Docker lake comparator timed out after 20 minutes." };
+    } else {
+      const args = ["comparator", "--json"];
+      if (!sandbox) args.push("--inadvisably-no-sandbox");
+      if (opts.paranoid) args.push("--paranoid");
+      r = await serial(() => run("lake", args, tmp, 1_200_000));
+      if (r.missing) return { accepted: false, message: LAKE_MISSING };
+      if (r.timedOut) return { accepted: false, message: "lake comparator timed out after 20 minutes." };
+    }
     const report = parseComparatorJson(r.stdout);
     if (!report) {
       return {
         accepted: false,
-        message: "lake comparator did not return a report. This toolchain may predate `lake comparator`; the workspace pins the toolchain it needs in `lean-toolchain`.",
+        sandboxed: false,
+        message: useDocker
+          ? `Docker lake comparator (${dockerImage}) did not return a JSON report.`
+          : "lake comparator did not return a report. This toolchain may predate `lake comparator`; the workspace pins the toolchain it needs in `lean-toolchain`.",
         detail: clipTail(r.stdout + r.stderr, 3000),
       };
     }
@@ -880,40 +1280,44 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
       if (k === "kernel_reports") for (const [kn, kv] of Object.entries<any>(v ?? {})) visit(`kernel: ${kn}`, kv);
       else visit(k, v);
     }
+    const accepted = report.judgement === "accepted";
+    const isSandboxed = useDocker ? (accepted ? (report.sandboxed ?? true) : !!report.sandboxed) : !!report.sandboxed;
     if (ws.sourcesHash() !== hashBefore) {
       return {
         accepted: false,
-        sandboxed: !!report.sandboxed,
+        sandboxed: isSandboxed,
         theorems: names,
         steps,
         message: "Workspace sources changed while certify was running; re-submit stale theorems and run certify again.",
       };
     }
-    const accepted = report.judgement === "accepted";
     const at = new Date().toISOString();
     const leanV = await run("lean", ["--version"], ws.root, 20_000);
+    const leanStr = leanV.code === 0 ? leanV.stdout.trim() : useDocker ? `docker:${dockerImage}` : "";
     ws.update((state) => {
       if (accepted) {
         for (const r2 of Object.values(state.results)) {
           if ((r2.verdict === "proved" || r2.verdict === "disproved") && certifiedSet.has(certName(r2.id, r2.label, r2.verdict))) {
-            r2.certified = { at, sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid, sourcesHash: hashBefore };
+            r2.certified = { at, sandboxed: isSandboxed, paranoid: !!opts.paranoid, sourcesHash: hashBefore };
             r2.sourcesHash = hashBefore;
           }
         }
       }
       state.lastCertify = {
-        at, judgement: String(report.judgement), sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid,
-        sourcesHash: hashBefore, theorems: names, lean: leanV.stdout.trim(),
+        at, judgement: String(report.judgement), sandboxed: isSandboxed, paranoid: !!opts.paranoid,
+        sourcesHash: hashBefore, theorems: names, lean: leanStr,
       };
     });
     return {
       accepted,
-      sandboxed: !!report.sandboxed,
+      sandboxed: isSandboxed,
       theorems: names,
       steps,
       message: accepted
         ? `ACCEPTED: ${names.length} theorem(s) replayed through the kernel from a clean build` +
-          (report.sandboxed ? ", sandboxed." : ", NOT sandboxed (no usable `bwrap` here). The bundled GitHub workflow reruns this sandboxed on Linux.")
+          (isSandboxed
+            ? useDocker ? ", sandboxed (Docker)." : ", sandboxed."
+            : ", NOT sandboxed (no usable `bwrap` here). The bundled GitHub workflow reruns this sandboxed on Linux.")
         : "REJECTED by lake comparator. No verdict was upgraded. Fix the failing step, re-`submit` the affected theorems, and certify again.",
       detail: failures.length ? failures.join("\n\n") : undefined,
     };
@@ -964,9 +1368,17 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
     const tag = `${r.id}${r.label ? ` [${r.label}]` : ""}`;
     for (const s of SANITY_FOR[r.id] ?? []) {
       const sr = state.results[resultKey(s, r.label)];
-      if (!sr) flags.push(`${tag} is proved but ${s} was not submitted: it is unconfirmed that the model can express a loss at all.`);
-      else if (sr.verdict === "disproved" && s === "SAN-01") flags.push(`${tag} is **vacuous**: SAN-01 is DISPROVED, so no state satisfies \`valid\`.`);
-      else if (sr.verdict === "disproved") {
+      if (!sr) {
+        flags.push(
+          s === "SAN-04"
+            ? `${tag} is proved but SAN-04 was not submitted: it is unconfirmed that \`withFlashLoan\` is well-formed.`
+            : `${tag} is proved but ${s} was not submitted: it is unconfirmed that the model can express a loss at all.`,
+        );
+      } else if (sr.verdict === "disproved" && s === "SAN-01") {
+        flags.push(`${tag} is **vacuous**: SAN-01 is DISPROVED, so no state satisfies \`valid\`.`);
+      } else if (sr.verdict === "disproved" && s === "SAN-04") {
+        flags.push(`${tag} has an **ill-formed flash-loan model**: SAN-04 is DISPROVED, so \`withFlashLoan\` either changes initial attacker wealth or is a no-op.`);
+      } else if (sr.verdict === "disproved") {
         flags.push(
           `${tag} holds **trivially**: ${s} is DISPROVED, so no modelled action changes ${s === "SAN-02" ? "attacker wealth" : "protocol equity"} in any state. ` +
             "That is a real guarantee only if the model contains every path that pays out; check the source map.",
@@ -1052,6 +1464,37 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
     for (const m of assumptions) L.push(`- **${m.kind}** \`${m.lean}\` — ${m.note ?? ""}${m.source ? ` (${m.source}${m.lines ? `:${m.lines}` : ""})` : ""}`);
     L.push("");
   }
+  if (state.snapshots?.length) {
+    L.push("## Before / After Audit Progression", "");
+    L.push("| Snapshot | Hash | Disproved | Proved | Open | Certified | Note |", "| --- | --- | --- | --- | --- | --- | --- |");
+    for (const sn of state.snapshots) {
+      L.push(
+        `| \`${mdCell(sn.name)}\` | \`${sn.sourcesHash.slice(0, 8)}…\` | ${sn.counts.disproved} | ${sn.counts.proved} | ${sn.counts.open} | ${sn.certified ? "yes" : "no"} | ${mdCell(sn.note ?? "")} |`,
+      );
+    }
+    const cmp = compareSnapshots(ws, state.snapshots[0].name);
+    L.push("");
+    if (cmp.fixed.length) {
+      L.push(`**Fixed since \`${mdCell(state.snapshots[0].name)}\`:** ${cmp.fixed.map((k) => `\`${mdCell(k)}\``).join(", ")}`, "");
+    }
+    if (cmp.regressed.length) {
+      L.push(`**Regressed since \`${mdCell(state.snapshots[0].name)}\`:** ${cmp.regressed.map((k) => `\`${mdCell(k)}\``).join(", ")}`, "");
+    }
+  }
+  if (state.diffChecks?.length) {
+    const curModelHash = ws.modelHash();
+    L.push("## Differential Rust ↔ Lean Checks", "");
+    L.push("| Timestamp | Matched | Rust compiled | Labels | Sources |", "| --- | --- | --- | --- | --- |");
+    for (const dc of state.diffChecks) {
+      const verdict = dc.ok ? "PASS" : "FAIL";
+      const labels = dc.labels.map((l) => `\`${mdCell(l)}\``).join(", ");
+      const isCurrent = dc.modelHash ? dc.modelHash === curModelHash : dc.sourcesHash === hash;
+      const shownHash = (dc.modelHash ?? dc.sourcesHash).slice(0, 8);
+      const freshness = isCurrent ? `current (\`${shownHash}…\`)` : `STALE (\`${shownHash}…\`)`;
+      L.push(`| ${mdCell(dc.at)} | ${dc.matched}/${dc.total} (${verdict}) | ${dc.rust_compiled ? "yes" : "no"} | ${labels || "—"} | ${freshness} |`);
+    }
+    L.push("");
+  }
   L.push(
     "## Reproduce",
     "",
@@ -1079,6 +1522,8 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
     notAssessed: notAssessed.map((e) => e.id),
     sanityWarnings: flags,
     mappings: state.mappings,
+    snapshots: state.snapshots ?? [],
+    diffChecks: state.diffChecks ?? [],
   };
   return { markdown: L.join("\n"), json };
 }

@@ -17,7 +17,7 @@ export interface CatalogEntry {
   id: string; // stable catalog id, e.g. "RT-01"
   lean: string; // name inside Euclid.Obligations
   title: string;
-  group: "bundle" | "sanity" | "invariant" | "rounding" | "shares" | "oracle" | "timing" | "routing";
+  group: "bundle" | "sanity" | "invariant" | "rounding" | "shares" | "oracle" | "timing" | "routing" | "security";
   exploitClasses: string[]; // exploit classes of solana-flash-guard this guards against
   instance?: "AtomicSystem" | "FlashLoanSystem"; // class instance the model must declare for State / Action
   params: Param[];
@@ -71,6 +71,26 @@ export const CATALOG: CatalogEntry[] = [
     ],
   },
   {
+    id: "FL-03",
+    lean: "SolvencySafe",
+    title: "No same-slot bundle lowers signed protocol solvency",
+    group: "bundle",
+    exploitClasses: ["bad-debt solvency deficit", "insolvency worsening", "signed equity drain"],
+    instance: "AtomicSystem",
+    params: [
+      STATE,
+      ACTION,
+      { name: "equity", kind: "ident", type: "State → Int", doc: "Signed protocol solvency (e.g. `(assets : Int) - liabilities`), which does not truncate deficits to 0." },
+    ],
+    appliesWhen: "Protocols where liabilities can exceed assets (bad debt, deficits) and `Nat` subtraction in FL-01 would truncate below zero.",
+    refuteHint: "Give a valid state, a slot, and a same-slot action list whose final signed `equity` strictly drops. Use `simp [AtomicSystem.valid]` and `simp [allSameSlot, AtomicSystem.actionSlot, ...]` where `decide` fails on typeclass projections.",
+    proveHint: "Prove `equity (sys.step s a) ≥ equity s` for every action (`cases a`), then induct on `bundle` (`induction bundle generalizing s`) and close `Int` arithmetic with `omega`.",
+    references: [
+      "SolanaFlashGuard/Core/FlashLoan.lean (AtomicSystem, execBundle)",
+      "SolanaFlashGuard/Exploits/CommonFlashLoan/CPIReentrancyInconsistency.lean",
+    ],
+  },
+  {
     id: "SAN-01",
     lean: "ValidInhabited",
     title: "Sanity: some state is valid",
@@ -78,9 +98,9 @@ export const CATALOG: CatalogEntry[] = [
     exploitClasses: [],
     instance: "AtomicSystem",
     params: [STATE, ACTION],
-    appliesWhen: "Always, whenever FL-01 or FL-02 is submitted.",
+    appliesWhen: "Always, whenever FL-01, FL-02, or FL-03 is submitted.",
     refuteHint: "If you can refute this your `valid` is contradictory and every bundle theorem is empty. Fix the model.",
-    proveHint: "Exhibit one concrete state: `⟨{ … }, by unfold …; decide⟩`.",
+    proveHint: "Exhibit one concrete state: `⟨{ … }, by simp [AtomicSystem.valid]⟩`. Use `simp [AtomicSystem.valid]` (and `simp [allSameSlot, AtomicSystem.actionSlot, ...]` for bundle witnesses) where `decide` fails on typeclass projections.",
     references: [],
   },
   {
@@ -93,7 +113,7 @@ export const CATALOG: CatalogEntry[] = [
     params: [STATE, ACTION],
     appliesWhen: "Always, whenever FL-02 is submitted.",
     refuteHint: "Refutable when `attackerWealth` is constant across valid states. FL-02 then holds trivially and means nothing unless the attacker's wallet, positions and debt are truly unaffected by every instruction. Usually: model the attacker.",
-    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where the attacker's net wealth moves, e.g. a reward claim. Close with `by unfold Model.valid; decide` or `by decide`.",
+    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where the attacker's net wealth moves, e.g. a reward claim. Use `simp [AtomicSystem.valid]` (and `simp [allSameSlot, AtomicSystem.actionSlot, ...]` for bundle witnesses) where `decide` fails on typeclass projections.",
     references: [],
   },
   {
@@ -106,8 +126,21 @@ export const CATALOG: CatalogEntry[] = [
     params: [STATE, ACTION],
     appliesWhen: "Always, whenever FL-01 is submitted.",
     refuteHint: "Refutable when no modelled action can move equity in any valid state. FL-01 then holds trivially: a real guarantee only if the model contains every path that pays out.",
-    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where equity changes: a fee accrual, an honest gain, a loss.",
+    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where equity changes: a fee accrual, an honest gain, a loss. Use `simp [AtomicSystem.valid]` (and `simp [allSameSlot, AtomicSystem.actionSlot, ...]` for bundle witnesses) where `decide` fails on typeclass projections.",
     references: [],
+  },
+  {
+    id: "SAN-04",
+    lean: "FlashLoanWellFormed",
+    title: "Sanity: flash-loan injection preserves initial wealth and changes state",
+    group: "sanity",
+    exploitClasses: [],
+    instance: "FlashLoanSystem",
+    params: [STATE, ACTION],
+    appliesWhen: "Always, whenever FL-02 is submitted.",
+    refuteHint: "Refutable when `withFlashLoan` alters initial net wealth or is a no-op (`withFlashLoan s B = s` for all `B > 0`), making FL-02 vacuous or unfaithful. Fix the `FlashLoanSystem` instance.",
+    proveHint: "Split the conjunction (`constructor`). First: `intro s B _; simp [FlashLoanSystem.withFlashLoan, FlashLoanSystem.attackerWealth]; omega`. Second: exhibit a valid state and `B = 1` with `simp [AtomicSystem.valid]` and `simp [FlashLoanSystem.withFlashLoan]`.",
+    references: ["SolanaFlashGuard/Core/FlashLoan.lean (FlashLoanSystem)"],
   },
   {
     id: "INV-01",
@@ -142,6 +175,25 @@ export const CATALOG: CatalogEntry[] = [
       "SolanaFlashGuard/Environments/Vault.lean (TokenVault.deposit_redeem_roundTrip_le)",
       "SolanaFlashGuard/Exploits/CommonFlashLoan/RoundingArbitrageLoop.lean",
       "SolanaFlashGuard/Exploits/HyloFamily/EpochBoundaryRace.lean",
+    ],
+  },
+  {
+    id: "RT-02",
+    lean: "StatefulRoundTripNoProfit",
+    title: "A state-mutating round trip never returns more than was put in",
+    group: "rounding",
+    exploitClasses: ["stateful deposit/withdraw rounding loop", "AMM swap-back arbitrage", "share price drift"],
+    params: [
+      validOf("S"),
+      { name: "legIn", kind: "ident", type: "S → Nat → S × Nat", doc: "First leg (e.g. deposit or swap in), returning the updated state `s'` and intermediate shares/tokens `mid`." },
+      { name: "legOut", kind: "ident", type: "S → Nat → Nat", doc: "Second leg (e.g. withdraw or swap back), evaluated in the post-first-leg state `s'`." },
+    ],
+    appliesWhen: "The first leg mutates pool reserves or share supply before the second leg runs, so the second leg depends on the updated state `s'`.",
+    refuteHint: "Exhibit a valid state `s` and input `x` where `legIn` updates state to `s'` and `legOut s' mid > x` (e.g. stray balance, ceil rounding, or stale reserves).",
+    proveHint: "Unfold `legIn` and `legOut`, simplify the pair `(s', mid)`, bound the two legs with `mulDivFloor_le_of_mul_le` and `mulDivFloor_mul_le`, then `omega`.",
+    references: [
+      "SolanaFlashGuard/Core/FixedPoint.lean (roundTrip_floor_le)",
+      "SolanaFlashGuard/Environments/Vault.lean (TokenVault.deposit_redeem_roundTrip_le)",
     ],
   },
   {
@@ -277,6 +329,38 @@ export const CATALOG: CatalogEntry[] = [
     references: ["SolanaFlashGuard/Environments/Oracle.lean (PythFeed.isValid)"],
   },
   {
+    id: "ORC-05",
+    lean: "StatefulRateConservative",
+    title: "Stateful/fallible inflow and outflow rates are conservative when accepted",
+    group: "oracle",
+    exploitClasses: ["Hylo dual-rate donation", "reverse-direction donation redemption", "depeg stale pricing"],
+    params: [
+      validOf("S"),
+      { name: "inflowRate", kind: "ident", type: "S → Nat → Nat → Option Nat", doc: "Stateful execution rate for inflows (`some r` if accepted, `none` if rejected), given state, live, and cached rates." },
+      { name: "outflowRate", kind: "ident", type: "S → Nat → Nat → Option Nat", doc: "Stateful execution rate for outflows (`some r` if accepted, `none` if rejected), given state, live, and cached rates." },
+    ],
+    appliesWhen: "Two-rate (live vs cached) pricing depends on protocol state or can revert (`Option Nat`) on depeg or staleness checks.",
+    refuteHint: "Exhibit a valid state, live/cached pair, and accepted rate `r` where inflow exceeds `live` or `cached`, or outflow falls below `live` or `cached`.",
+    proveHint: "Unfold `inflowRate`/`outflowRate`, split `if` guards, inject `some r`, and apply `Nat.min_le_left`/`Nat.min_le_right` (inflow) and `Nat.le_max_left`/`Nat.le_max_right` (outflow).",
+    references: ["SolanaFlashGuard/Environments/Oracle.lean", "SolanaFlashGuard/Exploits/HyloFamily/ReverseDonationRedemption.lean"],
+  },
+  {
+    id: "ORC-06",
+    lean: "ConfigStalenessEnforced",
+    title: "Accepted prices obey each feed's configured maxStale bound",
+    group: "oracle",
+    exploitClasses: ["stale oracle", "per-feed staleness misconfiguration", "epoch-boundary crank race"],
+    params: [
+      { name: "accepts", kind: "ident", type: "F → Slot → Prop", doc: "The program's own acceptance check for a feed at slot `now`." },
+      { name: "publishSlot", kind: "ident", type: "F → Slot", doc: "Slot the feed was published at." },
+      { name: "maxStale", kind: "ident", type: "F → Nat", doc: "Per-feed or on-chain configured staleness bound in slots." },
+    ],
+    appliesWhen: "The staleness bound is stored on-chain (per market/feed config) rather than hardcoded as a compile-time constant (for a constant bound, use ORC-04).",
+    refuteHint: "A feed and slot `now` the check accepts with `publishSlot feed > now` or `now - publishSlot feed > maxStale feed`.",
+    proveHint: "Unfold the acceptance predicate and project the two conjuncts. Run `simp only [Slot] at *` before `omega`.",
+    references: ["SolanaFlashGuard/Environments/Oracle.lean (PythFeed.isValid)"],
+  },
+  {
     id: "SLT-01",
     lean: "SlotGated",
     title: "Claims / votes / exits only strictly after the entry slot",
@@ -305,6 +389,70 @@ export const CATALOG: CatalogEntry[] = [
     proveHint: "Prove a numeraire-value bound per hop, lift by induction on the path (execRoute_numeraire_non_increasing).",
     references: ["SolanaFlashGuard/Exploits/HyloFamily/FeeRebateSelfLoop.lean"],
   },
+  {
+    id: "CYC-02",
+    lean: "StatefulNoProfitableCycle",
+    title: "No swap cycle is profitable in any valid protocol state",
+    group: "routing",
+    exploitClasses: ["multi-asset basket cycle arbitrage", "stateful pool cycle drain", "fee-rebate self loop"],
+    params: [
+      validOf("S"),
+      { name: "route", kind: "ident", type: "S → Asset → List Asset → Nat → Nat", doc: "Amount out after swapping from the start asset through each asset in the list, in protocol state `S`." },
+    ],
+    appliesWhen: "Multi-asset swaps or basket routes depend on pool/protocol state (reserves, prices, fees) rather than static global rates.",
+    refuteHint: "Exhibit a valid state, starting asset, intermediate path, and input amount where the cycle returns strictly more than `amount`.",
+    proveHint: "Prove a per-hop numeraire-value bound under `valid s`, then induct on the path.",
+    references: ["SolanaFlashGuard/Exploits/HyloFamily/FeeRebateSelfLoop.lean"],
+  },
+  {
+    id: "AUTH-01",
+    lean: "AuthorityEnforced",
+    title: "Privileged instructions require both the expected authority and a valid signer",
+    group: "security",
+    exploitClasses: ["missing signer check", "missing authority / owner check", "unauthorized admin instruction"],
+    params: [
+      validOf("S"),
+      { name: "accepts", kind: "ident", type: "S → Tx → Prop", doc: "Condition under which the instruction accepts transaction `tx` in state `s`." },
+      { name: "isAuthorized", kind: "ident", type: "S → Tx → Prop", doc: "Whether `tx`'s caller matches the program's expected authority / owner in state `s`." },
+      { name: "isSigner", kind: "ident", type: "Tx → Prop", doc: "Whether the authority account actually signed `tx`." },
+    ],
+    appliesWhen: "Any privileged or account-mutating instruction (admin config, withdraw, close, transfer authority, PDA ownership).",
+    refuteHint: "Exhibit a valid state and transaction accepted without `isSigner tx` (missing `Signer<'info>`) or with a spoofed authority (`¬ isAuthorized s tx`).",
+    proveHint: "Unfold `accepts` and project the authority-equality and signer-check conjuncts.",
+    references: [],
+  },
+  {
+    id: "ACC-01",
+    lean: "LamportConservation",
+    title: "Closed-system transitions conserve total lamports / token balances",
+    group: "security",
+    exploitClasses: ["double-credit / duplicate mutable account", "accounting minting from thin air", "lamport leak"],
+    params: [
+      validOf("S"),
+      { name: "step", kind: "ident", type: "S → A → S", doc: "Single-instruction transition over the modelled closed set of accounts." },
+      { name: "totalLamports", kind: "ident", type: "S → Nat", doc: "Sum of balances across all accounts in the closed system." },
+    ],
+    appliesWhen: "Instructions transfer lamports or SPL tokens between modelled accounts (without external mint/burn), including duplicate-account aliasing checks.",
+    refuteHint: "Exhibit a valid state and action (e.g. passing the same account as both source and destination, or debiting less than credited) where `totalLamports (step s a) ≠ totalLamports s`.",
+    proveHint: "`intro s a hv; cases a`, unfold `step` and `totalLamports`, split guards, and close each branch with `omega`.",
+    references: [],
+  },
+  {
+    id: "MATH-01",
+    lean: "CheckedArithmeticSafe",
+    title: "Successful arithmetic results stay within the integer bit-width bound",
+    group: "security",
+    exploitClasses: ["u64 / u128 truncation on cast", "silent overflow", "unchecked arithmetic wraparound"],
+    params: [
+      validOf("S"),
+      { name: "compute", kind: "ident", type: "S → Nat → Option Nat", doc: "Fallible arithmetic computation returning `some r` on success and `none` on checked overflow/revert." },
+      { name: "bound", kind: "nat", type: "Nat", doc: "Upper bound on accepted results (e.g. `u64::MAX` or a model constant)." },
+    ],
+    appliesWhen: "Computations cast intermediates (`as u64`), use unchecked arithmetic, or must prove results never exceed a fixed integer bound.",
+    refuteHint: "Exhibit a valid state, input `x`, and accepted result `r` where `compute s x = some r` and `r > bound`.",
+    proveHint: "Unfold `compute`, split the checked-overflow `if` branch (`none = some r` is absurd), inject `r`, and close `r ≤ bound` with `omega`.",
+    references: ["SolanaFlashGuard/Core/FixedPoint.lean"],
+  },
 ];
 
 export const byId = new Map(CATALOG.map((e) => [e.id, e]));
@@ -312,5 +460,6 @@ export const byId = new Map(CATALOG.map((e) => [e.id, e]));
 /** Which sanity theorems a bundle theorem depends on to be non-vacuous. */
 export const SANITY_FOR: Record<string, string[]> = {
   "FL-01": ["SAN-01", "SAN-03"],
-  "FL-02": ["SAN-01", "SAN-02"],
+  "FL-02": ["SAN-01", "SAN-02", "SAN-04"],
+  "FL-03": ["SAN-01"],
 };

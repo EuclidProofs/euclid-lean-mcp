@@ -16,7 +16,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p . && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
     "test": "node test/resolve.mjs && node test/e2e.mjs",
     "demo": "node examples/toy-vault/run.mjs",
     "prepack": "node -e \"for (const d of ['solana-flash-guard','euclid-obligations']) require('fs').rmSync('lean/'+d+'/.lake',{recursive:true,force:true})\"",

@@ -74,4 +74,13 @@ theorem wealth_never_moves : WealthResponsive.Refuted GatedStakeState StakeActio
     have : min amt s.attackerStake ≤ s.attackerStake := Nat.min_le_right _ _
     omega
 
+theorem stake_flash_well_formed : FlashLoanWellFormed GatedStakeState StakeAction :=
+  ⟨fun s B _ => flashLoan_wealth_neutral s B,
+   ⟨{ currentSlot := 0, honestStake := 0, rewardPool := 0, attackerWallet := 0, attackerDebt := 0,
+      attackerStake := 0, lastDepositSlot := 0 }, 1, rfl, by decide, by
+      intro h
+      have := congrArg GatedStakeState.attackerWallet h
+      change (0 + 1 : Nat) = 0 at this
+      omega⟩⟩
+
 end Proofs.Template

@@ -56,8 +56,13 @@ try {
   await submit({ id: "RT-01", label: "nonempty", verdict: "proved", bindings: { valid: "Model.validNonEmpty", roundTrip: "Model.depositThenWithdraw" }, proof: "Proofs.round_trip_no_profit" });
   await submit({ id: "RT-01", label: "any_state", verdict: "disproved", bindings: { ...V, roundTrip: "Model.depositThenWithdraw" }, proof: "Proofs.round_trip_profit_when_empty" });
   await submit({ id: "SHR-02", verdict: "open", reason: "The donate-then-redeem leg is not modelled in this example." });
-  for (const id of ["FL-01", "FL-02", "INV-01"]) await submit({ id, verdict: "open", reason: "No step function / FlashLoanSystem instance is modelled in this example." });
-  for (const id of ["ORC-01", "ORC-02", "ORC-03", "ORC-04", "SLT-01", "CYC-01", "SET-01"]) {
+  await submit({ id: "RT-02", verdict: "open", reason: "No separate stateful two-leg (legIn/legOut) wrapper is modelled; see RT-01." });
+  for (const id of ["FL-01", "FL-02", "FL-03", "INV-01", "ACC-01"]) {
+    await submit({ id, verdict: "open", reason: "No step function / AtomicSystem / FlashLoanSystem instance is modelled in this example." });
+  }
+  await submit({ id: "AUTH-01", verdict: "open", reason: "Account and signer validation is omitted from this arithmetic-only example model." });
+  await submit({ id: "MATH-01", verdict: "open", reason: "u64 cast bounds and overflow reverts are omitted from this Nat-based example model." });
+  for (const id of ["ORC-01", "ORC-02", "ORC-03", "ORC-04", "ORC-05", "ORC-06", "SLT-01", "CYC-01", "CYC-02", "SET-01"]) {
     await submit({ id, verdict: "not_applicable", reason: "toy-vault reads no oracle or second rate, pays no rewards, routes no swaps and carries no pending loss." });
   }
   console.log(await call("certify", { paranoid }));

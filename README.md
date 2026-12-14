@@ -14,15 +14,18 @@ Built on [`solana-flash-guard`](https://github.com/EuclidProofs/Flash-Loans-Lean
 
 | Tool | Purpose |
 | --- | --- |
-| `doctor` | Checks this machine (Node, git, Lean toolchain, sandbox, network) and says how to fix what is missing. |
+| `doctor` | Checks this machine (Node, git, Lean toolchain, sandbox, network, plus optional `rustc`, `cargo`, Docker, Charon/Aeneas) and says how to fix what is missing. |
 | `guide` | The method: workflow, Rust→Lean modelling rules, proof playbook for core Lean (no Mathlib), tested pitfalls, what the judge rejects. |
-| `catalog`, `theorem` | The 15 security theorems and 3 model-sanity theorems, with exact Lean statements, refutation forms, hints and references. |
+| `catalog`, `theorem` | The 23 security theorems and 4 model-sanity theorems, with exact Lean statements, refutation forms, hints and references. |
 | `library` | Browse and search the proof library: fixed-point lemmas, the flash-loan adversary, hostile stake-pool / AMM / oracle / vault models, ten worked exploit modules. |
 | `resolve_program` | From a mainnet program address to its source, through Solana verified builds, with a stated level of confidence that the source is the deployed program. |
-| `workspace_init`, `ws_write`, `ws_read`, `check` | A self-contained Lean project per audit, with compile errors returned as file / line / goal. |
-| `map_code` | The model↔source map and the list of assumptions that go into the certificate. |
+| `workspace_init`, `ws_write`, `ws_read`, `check` | A self-contained Lean project per audit (with pre-warmed `.olean` library caching across workspaces), returning compile errors as file / line / goal. |
+| `goal_at` | Built-in Lean tactic goal inspector (`⊢`) at any `sorry` or tactic line — no external LSP required. |
+| `diff_check` | Differential Rust ↔ Lean testing and exploit witness replay (`rustc` vs Lean `#eval` / expected values), recorded in the certificate. |
+| `map_code` | The model↔source map and assumptions/omissions list (`upsert`, `delete`, `reset`) that go into the certificate. |
 | `submit` | Records a verdict. The server writes the theorem statement; the agent supplies only model constants and a proof name. |
-| `certify` | Clean rebuild + `lake comparator`: statement comparison, axiom check, kernel replay. |
+| `snapshot` | Saves, lists, and compares audit snapshots (`pre-patch` vs patched progression), rendered in `CERTIFICATE.md`. |
+| `certify` | Clean rebuild + `lake comparator`: statement comparison, axiom check, kernel replay. Optional `use_docker: true` runs sandboxed certification on macOS/Windows. |
 | `status`, `report` | Progress, then `CERTIFICATE.md` and `certificate.json`. |
 
 There is also a prompt, `verify-solana-program`, that runs the whole workflow.
@@ -31,10 +34,12 @@ There is also a prompt, `verify-solana-program`, that runs the whole workflow.
 
 | Id | Property | Guards against |
 | --- | --- | --- |
-| FL-01 | No same-slot bundle lowers protocol equity | flash-loan drains, dual-rate donation, CPI desync |
+| FL-01 | No same-slot bundle lowers protocol equity (`Nat`) | flash-loan drains, dual-rate donation, CPI desync |
 | FL-02 | With any flash-loan budget, no same-slot bundle raises attacker net wealth | flash-loan extraction, reward sniping |
+| FL-03 | No same-slot bundle lowers signed protocol equity (`Int`) | solvency deficits masked by `Nat` saturating subtraction |
 | INV-01 | A named invariant holds at every instruction boundary | CPI desync, reentrancy, accounting drift |
 | RT-01 | A round trip never returns more than was put in | rounding loops, epoch-boundary race, rate arbitrage |
+| RT-02 | Stateful two-leg round trip (`legIn` → `legOut`) never returns more than input | stateful deposit/swap-and-unwind rounding loops |
 | FEE-01 | Every nonzero trade pays a nonzero fee | dust fee-bypass loops |
 | FEE-02 | The fee never exceeds the amount | truncating subtraction on net amounts |
 | SHR-01 | A deposit that mints zero shares takes zero assets | first-depositor share inflation |
@@ -42,10 +47,16 @@ There is also a prompt, `verify-solana-program`, that runs the whole workflow.
 | SET-01 | Withdrawals pay at most a pro-rata slice of net equity | loss-haircut front-running |
 | ORC-01 | A relied-on value is capped independently of attacker-controlled state | AMM spot manipulation, stake-pool donation |
 | ORC-02 / ORC-03 | Inflow / outflow pricing is conservative across live and cached rates | Hylo-style dual-rate arbitrage, slashing |
-| ORC-04 | Accepted prices are fresh | stale oracle |
+| ORC-04 | Accepted prices are fresh (constant `maxStale`) | stale oracle |
+| ORC-05 | Stateful `Option Nat` inflow / outflow pricing is conservative | stateful dual-rate arbitrage with rejected quotes |
+| ORC-06 | Accepted prices are fresh against per-feed/config `maxStale` | stale oracle with configurable max age |
 | SLT-01 | Claims, votes and exits only strictly after the entry slot | same-slot flash-stake sniping |
 | CYC-01 | No route that returns to its starting asset is profitable | basket cycle arbitrage |
-| SAN-01…03 | The model has a valid state; some action can move attacker wealth / equity | vacuous or trivially true bundle proofs |
+| CYC-02 | No stateful multi-hop cycle route is profitable | state-dependent AMM / basket cycle arbitrage |
+| AUTH-01 | Every accepted privileged transaction is authorized and signed | missing signer or authority check |
+| ACC-01 | Every instruction step conserves total lamports | lamport creation / leak accounting bugs |
+| MATH-01 | Every `some r` checked computation stays within `bound` | silent integer overflow / unchecked cast bounds |
+| SAN-01…04 | Model has a valid state; actions move attacker wealth / equity; `withFlashLoan` is wealth-neutral and non-trivial | vacuous, trivially true, or no-op flash-loan bundle proofs |
 
 Each property `P` is a Lean definition in
 [`lean/euclid-obligations/Euclid/Obligations.lean`](lean/euclid-obligations/Euclid/Obligations.lean),
@@ -86,22 +97,48 @@ no hooks. Mainnet only.
 
 Requirements: Node 20+, and Lean 4 through [elan](https://lean-lang.org/install/). Each
 workspace pins its toolchain (`leanprover/lean4-nightly:nightly-2026-11-17`, the one
-Flash-Loans-Lean uses); elan fetches it on first use.
+Flash-Loans-Lean uses); elan fetches it on first use. After the first `workspace_init`,
+compiled library `.olean` artifacts are cached in `$EUCLID_HOME/.olean-cache` so subsequent
+workspaces initialize in seconds.
+
+**Quick start via `npx` (no clone required):**
+
+Claude Code:
+
+```bash
+claude mcp add euclid -- npx -y euclid-lean-mcp
+```
+
+Claude Desktop, Cursor and other clients (`mcpServers` JSON):
+
+```json
+{
+  "mcpServers": {
+    "euclid": {
+      "command": "npx",
+      "args": ["-y", "euclid-lean-mcp"],
+      "env": { "EUCLID_HOME": "/absolute/path/for/audit-workspaces" }
+    }
+  }
+}
+```
+
+**Or build from a local clone:**
 
 ```bash
 git clone https://github.com/EuclidProofs/euclid-lean-mcp && cd euclid-lean-mcp
 npm install       # also compiles the server into dist/
-npm test          # resolution checks + 17 end-to-end checks, about a minute
+npm test          # resolution checks + end-to-end checks, about a minute
 npm run demo      # audits examples/toy-vault and prints the certificate
 ```
 
-Claude Code:
+Claude Code (local build):
 
 ```bash
 claude mcp add euclid -- node /absolute/path/to/euclid-lean-mcp/dist/index.js
 ```
 
-Claude Desktop, Cursor and other clients (`mcpServers` JSON):
+Claude Desktop, Cursor and other clients (`mcpServers` JSON, local build):
 
 ```json
 {
@@ -126,9 +163,9 @@ Then ask the agent:
 
 > Verify the Solana program at ./programs/my-vault with Euclid.
 
-For goal-state inspection while proving, connect a Lean interaction server alongside this
-one (`lean-lsp-mcp`, or the experimental `lean-beam-mcp` bundled with this Lean toolchain) and point it at the
-audit workspace.
+Goal-state inspection (`⊢`) is built in via `goal_at` — no external LSP is required. You
+may still connect a Lean interaction server (`lean-lsp-mcp`, or `lean-beam-mcp`) alongside
+this one for hover and go-to-definition.
 
 ## What a certificate does and does not establish
 
@@ -150,14 +187,18 @@ audit workspace.
 **Not checked by machine**
 
 - **That the model matches the program.** The agent writes `Model.lean` by reading the
-  source. The certificate prints the model↔source map and every recorded assumption so a
-  human can review them; that review is the trust base. For pure-Rust math crates, Charon
-  + Aeneas extraction can replace hand modelling (see
+  source. `diff_check` lets the agent cross-check Lean model expressions and concrete
+  exploit witnesses against compiled Rust (`rustc`) or expected outputs (recorded in the
+  certificate), and the certificate prints the model↔source map and every recorded
+  assumption so a human can review them; that review remains the trust base. For pure-Rust
+  math crates, Charon + Aeneas extraction can replace hand modelling (see
   `lean/solana-flash-guard/docs/SOLANA_AENEAS_INTEGRATION.md`); this server does not drive
   that yet.
-- **That the catalog is complete.** Fifteen properties cover the flash-loan and accounting
-  classes in solana-flash-guard. Account validation, signer and PDA checks, CPI target
-  checks and upgrade authority are out of scope.
+- **That the catalog is complete.** Twenty-three security properties (plus four sanity
+  properties) cover flash-loan, accounting, oracle, routing, rounding, modeled
+  authority/signer (`AUTH-01`), lamport conservation (`ACC-01`), and checked arithmetic
+  (`MATH-01`) classes. Unmodeled account validation, PDA derivation, CPI target checks and
+  upgrade authority remain out of scope.
 - **NOT APPLICABLE and OPEN** verdicts are the agent's word, with a reason.
 - **The deployed binary**, unless the audit started from an address with a verified
   build. Otherwise verdicts are about source as modelled, at the recorded commit.
@@ -168,11 +209,12 @@ audit workspace.
 | --- | --- |
 | local check only | `submit` accepted it: type-checks, clean axioms. Not yet replayed from a clean build. |
 | kernel replay, unsandboxed | `certify` passed without bubblewrap (macOS, Windows, root, or no `bwrap`). |
-| kernel replay, sandboxed | `certify` passed inside lake comparator's sandbox (Linux, non-root, `bwrap`). |
+| kernel replay, sandboxed | `certify` passed inside `lake comparator`'s sandbox (Linux, non-root, `bwrap`, or `certify({ use_docker: true })` via Docker on macOS/Windows). |
 
 Every workspace ships `.github/workflows/euclid-certify.yml`, which runs the sandboxed
-judge on push. The same bubblewrap setup runs `lake check` sandboxed in
-Flash-Loans-Lean's CI; the comparator workflow itself has not been run yet.
+judge on push. On macOS and Windows (or Linux without `bwrap`), passing
+`use_docker: true` to `certify` runs `lake comparator` inside a network-disabled Linux
+container with bubblewrap.
 
 ## Security of the server itself
 
@@ -197,7 +239,7 @@ GitHub when `EUCLID_TEST_NETWORK=1`. It has not been run against the live verify
 ## Layout
 
 ```
-src/                 server (catalog.ts, core.ts, resolve.ts, index.ts)
+src/                 server (catalog.ts, core.ts, diff.ts, resolve.ts, index.ts)
 guide/GUIDE.md       the method served by the `guide` tool
 lean/solana-flash-guard/    vendored proof library
 lean/euclid-obligations/    the catalog as Lean property schemas

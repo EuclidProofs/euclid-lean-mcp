@@ -22,7 +22,8 @@ one part no tool checks. So:
 - Never strengthen `valid` to make a proof go through unless the program enforces that
   condition on-chain. If you add an assumption, name it in `map_code` as an assumption.
 - A DISPROVED verdict is a finding. Do not "fix" the model to remove it; report it. You
-  may *additionally* model a patched version under a separate label to show the fix works.
+  may *additionally* model a patched version under a separate label — or save a pre-patch
+  `snapshot` before modelling the fix and compare after — to show the fix works.
 
 ## 2. Workflow
 
@@ -51,23 +52,35 @@ one part no tool checks. So:
    and `Proofs.lean` are the root modules imported by `submit` and `certify`, so any
    `Model/*.lean` or `Proofs/*.lean` file you add **must** be imported from `Model.lean`
    or `Proofs.lean` respectively.
-5. `check` until the model compiles. `map_code` each definition to source lines.
+5. `check` until the model compiles. `map_code` each definition to source lines (default
+   action is `upsert`; use `action: "delete"` to remove a single entry or `action: "reset"`
+   to clear all mappings). Optionally run `diff_check` to differentially test `Model.lean`
+   expressions (and exploit witnesses) against compiled Rust (`rustc`) or expected outputs;
+   recorded runs are included in the certificate (pass `clear_previous: true` to replace
+   pre-patch runs after updating `Model.lean`).
 6. For each applicable theorem: call `theorem` (read the statement, the refutation form
    and the hints; pass `bindings` as well to get `your_theorem_types.to_prove` and
    `to_disprove` ready to paste), then **try to refute first** (section 4), then prove.
 7. `ws_write` proofs in `Proofs.lean` (or `Proofs/*.lean` imported by `Proofs.lean`).
-   `check` allows `sorry`/`admit` warnings so you can inspect goals incrementally, while
-   `submit` and `certify` require zero `sorry`/`admit`. Pass `submit` the `bindings`
-   (fully qualified `Model.*` names, plus decimal literals for `Nat` parameters like
-   `ORC-04`'s `maxStale`) and `proof` (fully qualified `Proofs.*` theorem name) — the
-   server prepends `_root_.` and generates the theorem statement itself.
+   `check` allows `sorry`/`admit` warnings so you can inspect goals incrementally, and
+   `goal_at` inspects the exact Lean tactic goal state (`⊢`) at any `sorry` or tactic line
+   without requiring an external LSP. `submit` and `certify` require zero `sorry`/`admit`.
+   Pass `submit` the `bindings` (fully qualified `Model.*` names, plus decimal literals for
+   `Nat` parameters like `ORC-04`'s `maxStale` or `MATH-01`'s `bound`) and `proof` (fully
+   qualified `Proofs.*` theorem name) — the server prepends `_root_.` and generates the
+   theorem statement itself.
    Example: `submit(id: "FEE-02", verdict: "proved", bindings: { valid: "Model.valid", fee: "Model.withdrawFee" }, proof: "Proofs.fee_bounded")`.
 8. `certify` — reruns everything from a clean copy through `lake comparator` (kernel
-   replay, axiom check). Then `report`.
+   replay, axiom check). On macOS/Windows (or Linux without bubblewrap), pass
+   `use_docker: true` (and optionally `docker_image`) to run sandboxed certification inside
+   Docker. When verifying a patch, use `snapshot` (`action: "save"`, `"list"`, `"compare"`)
+   to capture pre-patch vs post-patch verdicts so `report` renders the progression table.
+   Then `report`.
 
-If a Lean interaction server is also connected (`lean-lsp-mcp`, `lean-beam-mcp`), use it
-on the workspace for goal states and hover; this server's `check` already returns unsolved
-goals in its error messages.
+Use `goal_at` for built-in goal-state inspection at any line in `Model*.lean` or
+`Proofs*.lean`; no external LSP is required. If a Lean interaction server (`lean-lsp-mcp`,
+`lean-beam-mcp`) is also connected, it can be used alongside `goal_at` for hover and
+definition lookups.
 
 ## 3. Modelling Rust in Lean
 
@@ -95,17 +108,41 @@ Bundle theorems need a class instance for your `State` and `Action`:
   This is the right level for most programs. **Pitfall:** `protocolEquity` returns `Nat`
   (saturating subtraction), so if you define equity as `assets - liabilities` from a
   zero-surplus state, any deficit clamps to `0` and FL-01 holds vacuously. Use an
-  unsigned backing metric, `INV-01` for signed solvency, or `FL-02`.
+  unsigned backing metric, **FL-03** (`SolvencySafe`, which takes a signed `equity : State → Int`),
+  `INV-01`, or `FL-02`.
 - **FL-02** needs `instance : FlashLoanSystem State Action`, which adds `attackerWealth`
   (wallet + positions − debt) and `withFlashLoan` (credits wallet and debt by `B`). Use
   it only when actions really are capped by the attacker's balance. Never give it a
   constant `attackerWealth` or a no-op `withFlashLoan`; submit FL-02 as not applicable
   instead.
+- **FL-03** (`SolvencySafe`) uses the same `AtomicSystem State Action` instance as FL-01,
+  but checks a signed `equity : State → Int` function so deficits below zero are detected
+  without `Nat` clamping.
 
 Submit the matching sanity theorems (same `label`) with every bundle verdict, proved or
-disproved: `SAN-01` and `SAN-03` with every `FL-01`; `SAN-01` and `SAN-02` with every
-`FL-02`. They show whether the model can express a loss at all, and the report prints
-the consequence.
+disproved: `SAN-01` and `SAN-03` with every `FL-01`; `SAN-01`, `SAN-02`, and `SAN-04`
+(`FlashLoanWellFormed`: `withFlashLoan` preserves `attackerWealth` and actually modifies
+state for some `B > 0`) with every `FL-02`; `SAN-01` with every `FL-03`. They show whether
+the model can express a loss at all, and the report prints the consequence.
+
+**Additional stateful and security obligations (catalog v0.2.0):**
+
+- **ORC-05** (`StatefulRateConservative`): stateful version of `ORC-02`/`ORC-03` where
+  `inflowRate` and `outflowRate` take `(s : S)` and return `Option Nat` (allowing rejected
+  rates via `none`).
+- **ORC-06** (`ConfigStalenessEnforced`): staleness bound where `maxStale : F → Nat` is
+  read from per-feed / on-chain config instead of a compile-time constant (`ORC-04`).
+- **CYC-02** (`StatefulNoProfitableCycle`): stateful multi-hop swap routing
+  (`route : S → Asset → List Asset → Nat → Nat`) never returns more than the input.
+- **RT-02** (`StatefulRoundTripNoProfit`): explicit two-leg round trip where
+  `legIn : S → Nat → S × Nat` updates state and returns intermediate output, and
+  `legOut : S → Nat → Nat` converts it back without profit (`legOut s' mid ≤ x`).
+- **AUTH-01** (`AuthorityEnforced`): every accepted privileged transaction satisfies both
+  `isAuthorized s tx` and `isSigner tx`.
+- **ACC-01** (`LamportConservation`): a `step : S → A → S` preserves `totalLamports`
+  across accounts (catches lamport creation/leak bugs).
+- **MATH-01** (`CheckedArithmeticSafe`): checked computation `compute : S → Nat → Option Nat`
+  returning `some r` always satisfies `r ≤ bound` (e.g. `u64::MAX`, passed as a `Nat` literal).
 
 ## 4. Proving and refuting (core Lean 4, no Mathlib)
 
@@ -147,20 +184,26 @@ Use `library` (action `search`) to find lemma names; do not guess them.
    bring in `mulDivFloor_mul_le`, then call `omega`.
 2. `omega` does not see through `Slot` / `Epoch`. Run `simp only [Slot] at *` first, or
    use `Nat.lt_of_lt_of_le` directly.
-3. `decide` does not unfold your `def … : Prop`. Write `by unfold Model.valid; decide`,
-   or declare the predicate with `abbrev`.
-4. `if x == 0` (`Bool`) and `if x = 0` (`Prop`) simplify differently. Prefer `=` in models.
+3. `decide` does not unfold your `def … : Prop` or typeclass projections like
+   `AtomicSystem.valid Model.Action s`. Write `by unfold Model.valid; decide`, declare the
+   predicate with `abbrev`, or unfold the typeclass projection with
+   `simp [AtomicSystem.valid]` (e.g. `by simp [AtomicSystem.valid, Model.valid]; decide`).
+4. For `allSameSlot` witnesses on concrete bundles (in `FL-01`, `FL-02`, `FL-03`
+   refutations), discharge the goal directly with
+   `simp [allSameSlot, AtomicSystem.actionSlot, Model.Action.slot]` (substituting your
+   action-slot helper name) instead of manual list-membership induction.
+5. `if x == 0` (`Bool`) and `if x = 0` (`Prop`) simplify differently. Prefer `=` in models.
    For `if x = 0`: `have h : ¬ x = 0 := by omega; simp only [h, ↓reduceIte]`.
    For `if x == 0` (`Bool`, e.g. in older helpers): include `beq_iff_eq` (`simp only [beq_iff_eq, h, ↓reduceIte]`).
-5. `simp [mulDivFloor]` leaves constants like `BPS` folded; add `BPS`, `RATE_SCALE` to the
+6. `simp [mulDivFloor]` leaves constants like `BPS` folded; add `BPS`, `RATE_SCALE` to the
    simp set, or close numeric goals with `decide` / `rfl`.
-6. To show two structures differ, project a field:
+7. To show two structures differ, project a field:
    `intro h; have := congrArg St.field h; simp at this`.
-7. `Nat` subtraction: `a - b + b = a` needs `b ≤ a`. Get the bound first.
-8. An instruction called `initialize` may be a constructor (`| initialize (slot : Slot)`),
+8. `Nat` subtraction: `a - b + b = a` needs `b ≤ a`. Get the bound first.
+9. An instruction called `initialize` may be a constructor (`| initialize (slot : Slot)`),
    but refer to it as `.initialize` or `Action.initialize`; a bare `initialize` elsewhere
    is rejected as the Lean command of that name.
-9. If a ∀-theorem resists for long, go back and search for a counterexample at the
+10. If a ∀-theorem resists for long, go back and search for a counterexample at the
    boundary values. Unprovable goals are usually false.
 
 ## 5. What the judge rejects
@@ -197,4 +240,7 @@ fix the proof or record the theorem as OPEN.
 - List OPEN and NOT APPLICABLE items with reasons. Never drop them.
 - If SAN-01 is disproved the bundle theorems are vacuous. If SAN-02 / SAN-03 is disproved
   the matching bundle theorem holds trivially (nothing in the model moves the quantity);
-  say so, and say whether the model really contains every payout path.
+  if SAN-04 is disproved `withFlashLoan` is malformed or a no-op so FL-02 does not model
+  flash-loan liquidity. Say so, and say whether the model really contains every payout path.
+- Recorded `diff_check` runs (`Differential Rust ↔ Lean Checks`) and `snapshot` entries
+  (`Before / After Audit Progression`) are automatically included in `CERTIFICATE.md`.
