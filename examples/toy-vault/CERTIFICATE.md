@@ -4,10 +4,10 @@
 | --- | --- |
 | Target | examples/toy-vault/program/src/lib.rs |
 | Source ↔ deployed program | Not applicable: audit of local source, no program address given. |
-| Model + proofs hash | `fbd38119a09f870b…` (sha256 over Model*.lean, Proofs*.lean) |
-| Catalog | euclid-obligations 0.2.0, `1b937ceafed46b77…`; solana-flash-guard @ 244ada1 |
+| Model + proofs hash | `3e4ba194275e1cdf…` (sha256 over Model*.lean, Proofs*.lean) |
+| Catalog | euclid-obligations 0.1.0, `85c31300e4be63e3…`; solana-flash-guard @ 244ada1 |
 | Permitted axioms | propext, Quot.sound, Classical.choice |
-| Judge | `lake comparator` accepted, **not sandboxed**, 2026-12-13T23:27:10.132Z — Lean (version 4.37.0-nightly-2026-11-17, x86_64-unknown-linux-gnu, commit 55069db87ef1cff027fd59149f022e63d6c5f1cf, Release) |
+| Judge | `lake comparator` accepted, **not sandboxed**, 2026-12-13T23:58:13.719Z — Lean (version 4.37.0-nightly-2026-11-17, arm64-apple-darwin24.6.0, commit 55069db87ef1cff027fd59149f022e63d6c5f1cf, Release) |
 
 **Summary:** 3 disproved, 2 proved, 4 open, 7 not applicable, 0 of 15 catalog theorems not assessed.
 
@@ -65,6 +65,7 @@
 
 - **assumption** `Model.validNonEmpty` — RT-01 [nonempty] covers only vaults with shares > 0 and balance > 0; the complement is covered by RT-01 [any_state]
 - **omission** `u64 / u128 overflow` — amounts are Nat; the u128 intermediates cannot overflow for u64 inputs, and the final `as u64` casts are not modelled (examples/toy-vault/program/src/lib.rs)
+- **omission** `total_assets == 0 division panic` — when total_shares > 0 and total_assets = 0, Rust panics on `/ 0` whereas Lean `mulDivFloor` returns 0; none of the modelled theorems rely on that case (examples/toy-vault/program/src/lib.rs:24)
 - **omission** `account validation` — signer / owner / PDA checks are outside this model (examples/toy-vault/program/src/lib.rs)
 
 ## Reproduce

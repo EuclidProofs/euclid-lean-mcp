@@ -44,20 +44,34 @@ export function run(cmd: string, args: string[], cwd: string, timeoutMs = 180_00
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const child = spawn(cmd, args, { cwd, env: toolEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    let settled = false;
+    const detached = process.platform !== "win32";
+    const child = spawn(cmd, args, { cwd, env: toolEnv(), stdio: ["ignore", "pipe", "pipe"], detached });
+    const done = (r: RunResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
     }, timeoutMs);
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e: NodeJS.ErrnoException) => {
-      clearTimeout(timer);
-      resolve({ code: null, stdout, stderr: stderr + String(e), timedOut, missing: e.code === "ENOENT" });
+      done({ code: null, stdout, stderr: stderr + String(e), timedOut, missing: e.code === "ENOENT" });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut, missing: false });
+      done({ code, stdout, stderr, timedOut, missing: false });
     });
   });
 }
@@ -86,16 +100,31 @@ function obligations(): string {
   return src;
 }
 
+let cachedObligationsVersion: string | undefined;
+export function obligationsVersion(): string {
+  if (cachedObligationsVersion) return cachedObligationsVersion;
+  try {
+    const lakefile = fs.readFileSync(path.join(LEAN_DIR, "euclid-obligations", "lakefile.toml"), "utf8");
+    const m = /^version\s*=\s*"([^"]+)"/m.exec(lakefile);
+    cachedObligationsVersion = m?.[1] ?? VERSION;
+  } catch {
+    cachedObligationsVersion = VERSION;
+  }
+  return cachedObligationsVersion;
+}
+
 /** Returns the source block of `def <name> …` up to the next blank line. */
 export function leanDef(name: string): string {
   const lines = obligations().split("\n");
-  const start = lines.findIndex((l) => l.startsWith(`def ${name} `) || l.startsWith(`def ${name}\n`));
+  const defRe = new RegExp(`^def ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`);
+  const start = lines.findIndex((l) => defRe.test(l));
   if (start < 0) return `-- definition ${name} not found`;
   let begin = start;
   // include a preceding docstring
   if (lines[start - 1]?.trimEnd().endsWith("-/")) {
-    begin = start - 1;
-    while (begin > 0 && !lines[begin].startsWith("/--")) begin--;
+    let p = start - 1;
+    while (p > 0 && !lines[p].startsWith("/--") && lines[p].trim() !== "") p--;
+    if (lines[p].startsWith("/--")) begin = p;
   }
   let end = start;
   while (end + 1 < lines.length && lines[end + 1].trim() !== "") end++;
@@ -110,9 +139,10 @@ export interface LintHit {
   file: string;
   line: number;
   rule: string;
+  unfinished?: boolean;
 }
 
-/** Blank out comments and string literals, keeping line structure. */
+/** Blank out comments, character literals, and string literals, keeping line structure. */
 export function stripLean(src: string): string {
   let out = "";
   let i = 0;
@@ -141,6 +171,16 @@ export function stripLean(src: string): string {
         out += " ";
         i++;
       }
+    } else if (src[i] === "'" && (i === 0 || !/[A-Za-z0-9_']/.test(src[i - 1]))) {
+      const rest = src.slice(i);
+      const charLit = /^'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[^'\n\\]|['\\])|[^'\\\n])'/.exec(rest);
+      if (charLit) {
+        out += " ".repeat(charLit[0].length);
+        i += charLit[0].length;
+      } else {
+        out += src[i];
+        i++;
+      }
     } else if (src[i] === '"') {
       out += " ";
       i++;
@@ -152,8 +192,10 @@ export function stripLean(src: string): string {
         out += src[i] === "\n" ? "\n" : " ";
         i++;
       }
-      out += " ";
-      i++;
+      if (i < src.length) {
+        out += " ";
+        i++;
+      }
     } else {
       out += src[i];
       i++;
@@ -162,6 +204,7 @@ export function stripLean(src: string): string {
   return out;
 }
 
+const UNFINISHED_TOKENS = new Set(["sorry", "admit"]);
 const FORBIDDEN_TOKENS = [
   "sorry", "admit", "axiom", "native_decide", "unsafe", "opaque", "implemented_by", "extern", "csimp",
   "macro", "macro_rules", "syntax", "notation", "infix", "infixl", "infixr", "prefix", "postfix",
@@ -176,12 +219,13 @@ export function lintSource(file: string, src: string, role: "model" | "proofs"):
   const hits: LintHit[] = [];
   const text = stripLean(src);
   const lineOf = (idx: number) => text.slice(0, idx).split("\n").length;
-  const add = (idx: number, rule: string) => hits.push({ file, line: lineOf(idx), rule });
+  const add = (idx: number, rule: string, unfinished = false) =>
+    hits.push(unfinished ? { file, line: lineOf(idx), rule, unfinished } : { file, line: lineOf(idx), rule });
 
   for (const m of text.matchAll(TOKEN_RE)) {
     // `| initialize (…)` is a constructor named after the usual Anchor instruction, not the command.
     if (m[1] === "initialize" && /\|\s*$/.test(text.slice(0, m.index!))) continue;
-    add(m.index!, `forbidden token \`${m[1]}\``);
+    add(m.index!, `forbidden token \`${m[1]}\``, UNFINISHED_TOKENS.has(m[1]));
   }
   for (const m of text.matchAll(/#eval|#exit|\bdeclare_\w+/g)) add(m.index!, `forbidden command \`${m[0]}\``);
   for (const m of text.matchAll(/\bset_option\s+([\w.]+)/g)) {
@@ -218,10 +262,19 @@ function clip(s: string, n = 3000): string {
   return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more characters)` : s;
 }
 
+function clipTail(s: string, n = 2500): string {
+  return s.length > n ? `… (${s.length - n} earlier characters)\n` + s.slice(-n) : s;
+}
+
 export function parseDiagnostics(output: string, root: string): Diagnostic[] {
   const diags: Diagnostic[] = [];
   const lines = output.split("\n");
   let pending: Diagnostic | undefined;
+  const relFile = (f: unknown): string => {
+    if (typeof f !== "string" || !f.trim()) return "";
+    const abs = path.isAbsolute(f) ? f : path.resolve(root, f);
+    return path.relative(root, abs);
+  };
   const flush = () => {
     if (pending) diags.push({ ...pending, message: clip(pending.message.trimEnd()) });
     pending = undefined;
@@ -233,7 +286,7 @@ export function parseDiagnostics(output: string, root: string): Diagnostic[] {
         if (j && typeof j.data === "string" && j.pos) {
           flush();
           diags.push({
-            file: path.relative(root, j.fileName ?? ""),
+            file: relFile(j.fileName),
             line: j.pos.line,
             column: j.pos.column,
             severity: j.severity,
@@ -248,8 +301,8 @@ export function parseDiagnostics(output: string, root: string): Diagnostic[] {
     const m = /^(error|warning|info): (.+?):(\d+):(\d+): (.*)$/.exec(line);
     if (m) {
       flush();
-      pending = { file: m[2], line: Number(m[3]), column: Number(m[4]), severity: m[1], message: m[5] };
-    } else if (/^(error|warning|info|trace): |^[✔✖⚠ℹ] |^Some required targets|^- |^Build completed/.test(line)) {
+      pending = { file: relFile(m[2]), line: Number(m[3]), column: Number(m[4]), severity: m[1], message: m[5] };
+    } else if (/^(error|warning|info|trace): |^[✔✖⚠ℹ] |^Some required targets|^Build completed/.test(line)) {
       flush();
       if (/^error: (?!build failed)/.test(line)) {
         diags.push({ file: "", line: 0, column: 0, severity: "error", message: line.slice(7) });
@@ -347,6 +400,12 @@ export class Workspace {
   save(s: WsState): void {
     fs.writeFileSync(this.statePath, JSON.stringify(s, null, 2) + "\n");
   }
+  update(fn: (s: WsState) => void): WsState {
+    const s = this.load();
+    fn(s);
+    this.save(s);
+    return s;
+  }
 
   /** Agent-owned Lean sources, relative paths, sorted. */
   sources(): string[] {
@@ -431,6 +490,7 @@ import Euclid.Obligations
 
 One theorem per catalog verdict. State each against the schema from
 \`Euclid.Obligations\` (or its \`.Refuted\` form), then pass its name to \`submit\`.
+Split into \`Proofs/*.lean\` and import them here when this grows.
 -/
 
 open SolanaFlashGuard.Core Euclid.Obligations
@@ -487,21 +547,35 @@ export async function initWorkspace(
   target: WsState["target"],
 ): Promise<{ ws: Workspace; build: RunResult }> {
   if (fs.existsSync(path.join(root, "euclid.json"))) throw new Error(`a Euclid workspace already exists at ${root}`);
-  if (fs.existsSync(root) && fs.readdirSync(root).length > 0) throw new Error(`${root} exists and is not empty`);
+  const existedBefore = fs.existsSync(root);
+  if (existedBefore) {
+    if (!fs.statSync(root).isDirectory()) throw new Error(`${root} exists and is not a directory`);
+    if (fs.readdirSync(root).length > 0) throw new Error(`${root} exists and is not empty`);
+  }
   fs.mkdirSync(root, { recursive: true });
-  copyDir(LEAN_DIR, path.join(root, "deps"), skipBuild);
-  fs.copyFileSync(path.join(LEAN_DIR, "euclid-obligations", "lean-toolchain"), path.join(root, "lean-toolchain"));
-  fs.writeFileSync(path.join(root, "lakefile.toml"), LAKEFILE(`audit-${name}`));
-  fs.writeFileSync(path.join(root, "Model.lean"), MODEL_SKELETON);
-  fs.writeFileSync(path.join(root, "Proofs.lean"), PROOFS_SKELETON);
-  fs.writeFileSync(path.join(root, ".gitignore"), ".lake/\nEuclidTmp_*.lean\n");
-  fs.mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
-  fs.writeFileSync(path.join(root, ".github", "workflows", "euclid-certify.yml"), CI_WORKFLOW);
-  const ws = new Workspace(root);
-  ws.save({ euclid: VERSION, name, createdAt: new Date().toISOString(), target, mappings: [], results: {} });
-  // Build the library once so later checks take seconds; this also writes lake-manifest.json.
-  const build = await serial(() => run("lake", ["build", "Euclid", "Model", "Proofs"], root, 600_000));
-  return { ws, build };
+  try {
+    copyDir(LEAN_DIR, path.join(root, "deps"), skipBuild);
+    fs.copyFileSync(path.join(LEAN_DIR, "euclid-obligations", "lean-toolchain"), path.join(root, "lean-toolchain"));
+    fs.writeFileSync(path.join(root, "lakefile.toml"), LAKEFILE(`audit-${name}`));
+    fs.writeFileSync(path.join(root, "Model.lean"), MODEL_SKELETON);
+    fs.writeFileSync(path.join(root, "Proofs.lean"), PROOFS_SKELETON);
+    fs.writeFileSync(path.join(root, ".gitignore"), ".lake/\nEuclidTmp_*.lean\n");
+    fs.mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".github", "workflows", "euclid-certify.yml"), CI_WORKFLOW);
+    const ws = new Workspace(root);
+    ws.save({ euclid: VERSION, name, createdAt: new Date().toISOString(), target, mappings: [], results: {} });
+    // Build the library once so later checks take seconds; this also writes lake-manifest.json.
+    const build = await serial(() => run("lake", ["build", "Euclid", "Model", "Proofs"], root, 600_000));
+    if (build.missing || build.timedOut || build.code !== 0) {
+      if (!existedBefore) fs.rmSync(root, { recursive: true, force: true });
+      else for (const ent of fs.readdirSync(root)) fs.rmSync(path.join(root, ent), { recursive: true, force: true });
+    }
+    return { ws, build };
+  } catch (e) {
+    if (!existedBefore) fs.rmSync(root, { recursive: true, force: true });
+    else for (const ent of fs.readdirSync(root)) fs.rmSync(path.join(root, ent), { recursive: true, force: true });
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -523,13 +597,16 @@ export async function checkFile(ws: Workspace, rel: string): Promise<{ ok: boole
 // Statements
 // ---------------------------------------------------------------------------------------
 
+const stripRoot = (s: string) => s.replace(/^_root_\./, "");
+
 export function buildStatement(entry: CatalogEntry, bindings: Record<string, string>, refuted: boolean): string {
   const args: string[] = [];
   for (const p of entry.params) {
     const v = bindings[p.name];
     if (v === undefined) throw new Error(`missing binding for \`${p.name}\` (${p.type}): ${p.doc}`);
+    const raw = stripRoot(v);
     if (p.kind === "nat" && /^\d+$/.test(v)) args.push(v);
-    else if (IDENT.test(v)) args.push(`_root_.${v}`);
+    else if (IDENT.test(raw)) args.push(`_root_.${raw}`);
     else throw new Error(`binding \`${p.name}\` must be a plain Lean identifier${p.kind === "nat" ? " or a number" : ""}, got: ${v}`);
   }
   const extra = Object.keys(bindings).filter((k) => !entry.params.some((p) => p.name === k));
@@ -574,20 +651,22 @@ export async function submit(ws: Workspace, input: SubmitInput): Promise<SubmitO
   const label = input.label ?? "";
   if (label && !LABEL.test(label)) throw new Error("label must match [a-z][a-z0-9_]* (max 32 chars)");
   const key = resultKey(entry.id, label);
-  const state = ws.load();
   const now = new Date().toISOString();
 
   if (input.verdict === "open" || input.verdict === "not_applicable") {
     if (!input.reason || input.reason.trim().length < 10) throw new Error("a `reason` (one or two sentences) is required for open / not_applicable");
-    state.results[key] = {
-      id: entry.id, label, verdict: input.verdict, bindings: input.bindings ?? {}, reason: input.reason.trim(),
-      sourcesHash: ws.sourcesHash(), checkedAt: now,
-    };
-    ws.save(state);
+    const hash = ws.sourcesHash();
+    ws.update((state) => {
+      state.results[key] = {
+        id: entry.id, label, verdict: input.verdict, bindings: input.bindings ?? {}, reason: input.reason!.trim(),
+        sourcesHash: hash, checkedAt: now,
+      };
+    });
     return { accepted: true, key, message: `${key} recorded as ${input.verdict.toUpperCase()} (unverified; reason stored).` };
   }
 
-  if (!input.proof || !IDENT.test(input.proof)) throw new Error("`proof` must be the fully qualified name of your theorem, e.g. Proofs.fee_bounded");
+  const proofName = input.proof ? stripRoot(input.proof) : undefined;
+  if (!proofName || !IDENT.test(proofName)) throw new Error("`proof` must be the fully qualified name of your theorem, e.g. Proofs.fee_bounded");
   const refuted = input.verdict === "disproved";
   const statement = buildStatement(entry, input.bindings ?? {}, refuted);
   const name = certName(entry.id, label, input.verdict);
@@ -597,9 +676,12 @@ export async function submit(ws: Workspace, input: SubmitInput): Promise<SubmitO
     return { accepted: false, key, statement, lint, message: "Rejected by lint before Lean ran. Remove the listed constructs (guide section 5)." };
   }
 
+  const hashBefore = ws.sourcesHash();
+
   // 1. The statement must elaborate against the model alone (bindings may not point into Proofs).
   const stmtCheck = await leanOnTemp(ws, `import Euclid.Obligations\nimport Model\nexample : Prop := ${statement}\n`);
   if (stmtCheck.r.missing) return { accepted: false, key, message: LAKE_MISSING };
+  if (stmtCheck.r.timedOut) return { accepted: false, key, statement, message: "Lean timed out while checking the statement." };
   const stmtErrors = stmtCheck.diags.filter((d) => d.severity === "error");
   if (stmtCheck.r.code !== 0 || stmtErrors.length) {
     return {
@@ -613,7 +695,7 @@ export async function submit(ws: Workspace, input: SubmitInput): Promise<SubmitO
   // 2. The proof must have exactly that type, and use only the permitted axioms.
   const body =
     `import Euclid.Obligations\nimport Model\nimport Proofs\n` +
-    `theorem ${name} : ${statement} := _root_.${input.proof}\n#print axioms ${name}\n`;
+    `theorem ${name} : ${statement} := _root_.${proofName}\n#print axioms ${name}\n`;
   const proofCheck = await leanOnTemp(ws, body);
   const errors = proofCheck.diags.filter((d) => d.severity === "error");
   if (proofCheck.r.timedOut) return { accepted: false, key, statement, message: "Lean timed out while checking the proof." };
@@ -623,7 +705,12 @@ export async function submit(ws: Workspace, input: SubmitInput): Promise<SubmitO
       message: "Lean rejected the proof. If the error is a type mismatch, your theorem does not state the catalog property with these bindings.",
     };
   }
-  const axMsg = proofCheck.diags.find((d) => d.message.includes(`'${name}'`));
+  const axMsg = proofCheck.diags.find(
+    (d) =>
+      d.severity === "information" &&
+      d.message.includes(`'${name}'`) &&
+      (d.message.includes("does not depend on any axioms") || d.message.includes("depends on axioms:")),
+  );
   let axioms: string[] | undefined;
   if (axMsg?.message.includes("does not depend on any axioms")) axioms = [];
   else {
@@ -636,12 +723,21 @@ export async function submit(ws: Workspace, input: SubmitInput): Promise<SubmitO
     return { accepted: false, key, statement, axioms, message: `Rejected: the proof depends on non-permitted axioms: ${bad.join(", ")}.` };
   }
 
-  state.results[key] = {
-    id: entry.id, label, verdict: input.verdict, bindings: input.bindings ?? {}, proof: input.proof, statement, axioms,
-    sourcesHash: ws.sourcesHash(), checkedAt: now,
-  };
-  ws.save(state);
-  const sanity = (SANITY_FOR[entry.id] ?? []).filter((s) => state.results[resultKey(s, label)]?.verdict !== "proved");
+  if (ws.sourcesHash() !== hashBefore) {
+    return {
+      accepted: false, key, statement,
+      message: "Workspace sources changed while Lean was checking this submission; please re-submit.",
+    };
+  }
+
+  let sanity: string[] = [];
+  ws.update((state) => {
+    state.results[key] = {
+      id: entry.id, label, verdict: input.verdict, bindings: input.bindings ?? {}, proof: proofName, statement, axioms,
+      sourcesHash: hashBefore, checkedAt: now,
+    };
+    sanity = (SANITY_FOR[entry.id] ?? []).filter((s) => state.results[resultKey(s, label)]?.verdict !== "proved");
+  });
   return {
     accepted: true, key, statement, axioms,
     message:
@@ -672,6 +768,28 @@ async function haveBwrap(): Promise<boolean> {
   return r.code === 0;
 }
 
+function parseComparatorJson(stdout: string): any | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed) return undefined;
+  try {
+    const j = JSON.parse(trimmed);
+    if (j && typeof j === "object" && typeof j.judgement === "string") return j;
+  } catch {
+    /* scan below */
+  }
+  const end = stdout.lastIndexOf("}");
+  if (end < 0) return undefined;
+  for (let idx = stdout.lastIndexOf("{", end); idx >= 0; idx = stdout.lastIndexOf("{", idx - 1)) {
+    try {
+      const j = JSON.parse(stdout.slice(idx, end + 1));
+      if (j && typeof j === "object" && typeof j.judgement === "string") return j;
+    } catch {
+      /* keep scanning earlier `{` */
+    }
+  }
+  return undefined;
+}
+
 export function writeChallenge(ws: Workspace, state: WsState): string[] {
   const resolved = Object.values(state.results)
     .filter((r) => r.verdict === "proved" || r.verdict === "disproved")
@@ -687,7 +805,7 @@ export function writeChallenge(ws: Workspace, state: WsState): string[] {
     names.push(name);
     const doc = `/-- ${r.id}${r.label ? ` [${r.label}]` : ""} — ${entry.title} — ${r.verdict.toUpperCase()} -/\n`;
     challenge += `${doc}theorem ${name} :\n    ${stmt} := sorry\n\n`;
-    solution += `${doc}theorem ${name} :\n    ${stmt} := _root_.${r.proof}\n\n`;
+    solution += `${doc}theorem ${name} :\n    ${stmt} := _root_.${stripRoot(r.proof ?? "")}\n\n`;
   }
   fs.writeFileSync(path.join(ws.root, "Challenge.lean"), challenge);
   fs.writeFileSync(path.join(ws.root, "Solution.lean"), solution);
@@ -699,17 +817,13 @@ export function writeChallenge(ws: Workspace, state: WsState): string[] {
 }
 
 export async function certify(ws: Workspace, opts: { paranoid?: boolean; requireSandbox?: boolean }): Promise<CertifyOutcome> {
-  const state = ws.load();
+  const initialState = ws.load();
   const lint = ws.lint();
   if (lint.length) {
     return { accepted: false, message: "Lint failed; nothing was judged.", detail: lint.map((h) => `${h.file}:${h.line}: ${h.rule}`).join("\n") };
   }
-  const names = writeChallenge(ws, state);
-  if (!names.length) return { accepted: false, message: "No PROVED or DISPROVED verdicts to certify yet. Use `submit` first." };
-  if (!fs.existsSync(path.join(ws.root, "lake-manifest.json"))) {
-    const b = await serial(() => run("lake", ["build", "Model"], ws.root, 600_000));
-    if (b.missing) return { accepted: false, message: LAKE_MISSING };
-  }
+  const hasResolved = Object.values(initialState.results).some((r) => r.verdict === "proved" || r.verdict === "disproved");
+  if (!hasResolved) return { accepted: false, message: "No PROVED or DISPROVED verdicts to certify yet. Use `submit` first." };
 
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
   const sandbox = !isRoot && (await haveBwrap());
@@ -719,6 +833,18 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
       message: "A sandboxed run was required but is not possible here (needs Linux, `bwrap` on PATH, and a non-root user). Push the workspace and let the bundled GitHub workflow run `lake comparator`.",
     };
   }
+
+  if (!fs.existsSync(path.join(ws.root, "lake-manifest.json"))) {
+    const b = await serial(() => run("lake", ["build", "Model"], ws.root, 600_000));
+    if (b.missing) return { accepted: false, message: LAKE_MISSING };
+  } else {
+    const probe = await run("lake", ["--version"], ws.root, 10_000);
+    if (probe.missing) return { accepted: false, message: LAKE_MISSING };
+  }
+
+  const hashBefore = ws.sourcesHash();
+  const names = writeChallenge(ws, initialState);
+  const certifiedSet = new Set(names);
 
   // Comparator assumes a clean build: judge a fresh copy without any .lake directory.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "euclid-certify-"));
@@ -730,15 +856,12 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
     const r = await serial(() => run("lake", args, tmp, 1_200_000));
     if (r.missing) return { accepted: false, message: LAKE_MISSING };
     if (r.timedOut) return { accepted: false, message: "lake comparator timed out after 20 minutes." };
-    const start = r.stdout.indexOf("{");
-    let report: any;
-    try {
-      report = JSON.parse(r.stdout.slice(start));
-    } catch {
+    const report = parseComparatorJson(r.stdout);
+    if (!report) {
       return {
         accepted: false,
         message: "lake comparator did not return a report. This toolchain may predate `lake comparator`; the workspace pins the toolchain it needs in `lean-toolchain`.",
-        detail: clip(r.stdout + r.stderr, 3000),
+        detail: clipTail(r.stdout + r.stderr, 3000),
       };
     }
     const steps: Record<string, string> = {};
@@ -749,7 +872,7 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
         if (node.judgement !== "success") {
           const o = node.output ?? {};
           const text = o.proc ? `${o.proc.stdout ?? ""}${o.proc.stderr ?? ""}` : (o.str?.string ?? JSON.stringify(o));
-          failures.push(`[${name}] ${clip(String(text).trim(), 2500)}`);
+          failures.push(`[${name}] ${clipTail(String(text).trim(), 2500)}`);
         }
       }
     };
@@ -757,23 +880,32 @@ export async function certify(ws: Workspace, opts: { paranoid?: boolean; require
       if (k === "kernel_reports") for (const [kn, kv] of Object.entries<any>(v ?? {})) visit(`kernel: ${kn}`, kv);
       else visit(k, v);
     }
+    if (ws.sourcesHash() !== hashBefore) {
+      return {
+        accepted: false,
+        sandboxed: !!report.sandboxed,
+        theorems: names,
+        steps,
+        message: "Workspace sources changed while certify was running; re-submit stale theorems and run certify again.",
+      };
+    }
     const accepted = report.judgement === "accepted";
-    const hash = ws.sourcesHash();
     const at = new Date().toISOString();
     const leanV = await run("lean", ["--version"], ws.root, 20_000);
-    if (accepted) {
-      for (const r2 of Object.values(state.results)) {
-        if (r2.verdict === "proved" || r2.verdict === "disproved") {
-          r2.certified = { at, sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid, sourcesHash: hash };
-          r2.sourcesHash = hash;
+    ws.update((state) => {
+      if (accepted) {
+        for (const r2 of Object.values(state.results)) {
+          if ((r2.verdict === "proved" || r2.verdict === "disproved") && certifiedSet.has(certName(r2.id, r2.label, r2.verdict))) {
+            r2.certified = { at, sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid, sourcesHash: hashBefore };
+            r2.sourcesHash = hashBefore;
+          }
         }
       }
-    }
-    state.lastCertify = {
-      at, judgement: String(report.judgement), sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid,
-      sourcesHash: hash, theorems: names, lean: leanV.stdout.trim(),
-    };
-    ws.save(state);
+      state.lastCertify = {
+        at, judgement: String(report.judgement), sandboxed: !!report.sandboxed, paranoid: !!opts.paranoid,
+        sourcesHash: hashBefore, theorems: names, lean: leanV.stdout.trim(),
+      };
+    });
     return {
       accepted,
       sandboxed: !!report.sandboxed,
@@ -798,6 +930,8 @@ function fileSha(p: string): string {
   return createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
+const mdCell = (s: string) => s.replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+
 export function buildReport(ws: Workspace, deployment?: string): { markdown: string; json: unknown } {
   const state = ws.load();
   const hash = ws.sourcesHash();
@@ -814,10 +948,13 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
   };
   const row = (r: Result) => {
     const e = byId.get(r.id)!;
-    const bind = Object.entries(r.bindings).map(([k, v]) => `${k} := \`${v}\``).join(", ");
-    return `| ${r.id}${r.label ? ` [${r.label}]` : ""} | ${e.title} | ${status(r)} | ${bind || "—"} | ${r.proof ? `\`${r.proof}\`` : (r.reason ?? "")} |`;
+    const bind = Object.entries(r.bindings).map(([k, v]) => `${mdCell(k)} := \`${mdCell(v)}\``).join(", ");
+    const witnessOrReason = r.proof ? `\`${mdCell(r.proof)}\`` : mdCell(r.reason ?? "");
+    return `| ${r.id}${r.label ? ` [${mdCell(r.label)}]` : ""} | ${mdCell(e.title)} | ${status(r)} | ${bind || "—"} | ${witnessOrReason} |`;
   };
   const by = (v: Verdict) => results.filter((r) => r.verdict === v && byId.get(r.id)!.group !== "sanity").sort((a, b) => resultKey(a.id, a.label).localeCompare(resultKey(b.id, b.label)));
+  const freshBy = (v: Verdict) => by(v).filter(fresh);
+  const staleCount = by("proved").filter((r) => !fresh(r)).length + by("disproved").filter((r) => !fresh(r)).length;
   const assessed = new Set(results.map((r) => r.id));
   const core = CATALOG.filter((e) => e.group !== "sanity");
   const notAssessed = core.filter((e) => !assessed.has(e.id));
@@ -840,25 +977,28 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
   const assumptions = state.mappings.filter((m) => m.kind !== "definition");
   const lc = state.lastCertify;
   const lcCurrent = lc && lc.sourcesHash === hash;
+  const obVersion = obligationsVersion();
 
   const L: string[] = [];
   L.push(`# Euclid verification certificate — ${state.name}`, "");
   L.push("| | |", "| --- | --- |");
-  L.push(`| Target | ${state.target.repo ?? state.target.path ?? "(not recorded)"} |`);
-  if (state.target.commit) L.push(`| Commit | \`${state.target.commit}\` |`);
-  if (state.target.programId) L.push(`| Program id | \`${state.target.programId}\` |`);
+  L.push(`| Target | ${mdCell(state.target.repo ?? state.target.path ?? "(not recorded)")} |`);
+  if (state.target.commit) L.push(`| Commit | \`${mdCell(state.target.commit)}\` |`);
+  if (state.target.programId) L.push(`| Program id | \`${mdCell(state.target.programId)}\` |`);
   const prov = state.target.provenance;
   if (prov) {
     L.push(`| Source ↔ deployed program | ${provenanceLine(prov)} |`);
     if (prov.onChainHash) L.push(`| Deployed program hash | \`${prov.onChainHash}\` as of ${prov.checkedAt}${prov.isFrozen ? " (program is frozen: it cannot be upgraded)" : ""} |`);
-    if (deployment) L.push(`| Deployment check | ${deployment} |`);
+    if (deployment) L.push(`| Deployment check | ${mdCell(deployment)} |`);
   } else if (state.target.programId) {
     L.push("| Source ↔ deployed program | **Not established:** the program id was recorded but never resolved with `resolve_program`. |");
+    if (deployment) L.push(`| Deployment check | ${mdCell(deployment)} |`);
   } else {
     L.push("| Source ↔ deployed program | Not applicable: audit of local source, no program address given. |");
+    if (deployment) L.push(`| Deployment check | ${mdCell(deployment)} |`);
   }
   L.push(`| Model + proofs hash | \`${hash.slice(0, 16)}…\` (sha256 over Model*.lean, Proofs*.lean) |`);
-  L.push(`| Catalog | euclid-obligations ${VERSION}, \`${fileSha(OBLIGATIONS_PATH).slice(0, 16)}…\`; solana-flash-guard @ ${LIBRARY_COMMIT} |`);
+  L.push(`| Catalog | euclid-obligations ${obVersion}, \`${fileSha(OBLIGATIONS_PATH).slice(0, 16)}…\`; solana-flash-guard @ ${LIBRARY_COMMIT} |`);
   L.push(`| Permitted axioms | ${PERMITTED_AXIOMS.join(", ")} |`);
   L.push(
     `| Judge | ${
@@ -869,8 +1009,9 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
   );
   L.push("");
   L.push(
-    `**Summary:** ${by("disproved").length} disproved, ${by("proved").length} proved, ${by("open").length} open, ` +
-      `${by("not_applicable").length} not applicable, ${notAssessed.length} of ${core.length} catalog theorems not assessed.`,
+    `**Summary:** ${freshBy("disproved").length} disproved, ${freshBy("proved").length} proved` +
+      (staleCount ? ` (${staleCount} stale — sources changed since check)` : "") +
+      `, ${by("open").length} open, ${by("not_applicable").length} not applicable, ${notAssessed.length} of ${core.length} catalog theorems not assessed.`,
     "",
   );
   L.push(
@@ -901,7 +1042,8 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
   if (state.mappings.filter((m) => m.kind === "definition").length) {
     L.push("| Lean | Source | Note |", "| --- | --- | --- |");
     for (const m of state.mappings.filter((m) => m.kind === "definition")) {
-      L.push(`| \`${m.lean}\` | ${m.source}${m.lines ? `:${m.lines}` : ""} | ${m.note ?? ""} |`);
+      const srcCol = mdCell(`${m.source}${m.lines ? `:${m.lines}` : ""}`);
+      L.push(`| \`${mdCell(m.lean)}\` | ${srcCol} | ${mdCell(m.note ?? "")} |`);
     }
     L.push("");
   } else L.push("_No mappings recorded. The correspondence between model and program is undocumented._", "");
@@ -923,6 +1065,7 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
   );
   const json = {
     euclid: VERSION,
+    obligationsVersion: obVersion,
     name: state.name,
     target: state.target,
     deploymentCheck: deployment ?? null,
@@ -931,6 +1074,7 @@ export function buildReport(ws: Workspace, deployment?: string): { markdown: str
     libraryCommit: LIBRARY_COMMIT,
     permittedAxioms: PERMITTED_AXIOMS,
     certify: lcCurrent ? lc : null,
+    staleCount,
     results: results.map((r) => ({ ...r, status: status(r) })),
     notAssessed: notAssessed.map((e) => e.id),
     sanityWarnings: flags,

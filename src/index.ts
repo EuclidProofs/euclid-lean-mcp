@@ -48,8 +48,15 @@ async function guard(fn: () => Promise<Content> | Content): Promise<Content> {
 const CURRENT = path.join(EUCLID_HOME, ".current");
 let current: string | undefined;
 function resolveWs(explicit?: string): Workspace {
-  let root = explicit;
-  if (root && !path.isAbsolute(root)) root = path.join(EUCLID_HOME, root);
+  let root = explicit?.trim() || undefined;
+  if (root && !path.isAbsolute(root)) {
+    const home = path.resolve(EUCLID_HOME);
+    const resolved = path.resolve(home, root);
+    if (!resolved.startsWith(home + path.sep)) {
+      throw new Error(`workspace name must stay inside ${home} (or pass an absolute path)`);
+    }
+    root = resolved;
+  }
   root ??= current;
   if (!root && fs.existsSync(CURRENT)) root = fs.readFileSync(CURRENT, "utf8").trim();
   if (!root) throw new Error("No workspace yet. Call `workspace_init` first, or pass `workspace` (a name under the Euclid home, or an absolute path).");
@@ -203,8 +210,22 @@ server.registerTool(
       if (action === "read") {
         if (!p) return fail("`path` is required for read");
         const abs = path.resolve(LEAN_DIR, p);
-        if (!abs.startsWith(LEAN_DIR + path.sep) || !fs.existsSync(abs)) return fail(`no such library file: ${p}`);
+        const relNorm = path.relative(LEAN_DIR, abs);
+        if (
+          !abs.startsWith(LEAN_DIR + path.sep) ||
+          relNorm.split(path.sep).includes(".lake") ||
+          !fs.existsSync(abs) ||
+          !fs.statSync(abs).isFile()
+        ) {
+          return fail(`no such library file: ${p}`);
+        }
         const lines = fs.readFileSync(abs, "utf8").split("\n");
+        if (from_line !== undefined && from_line > lines.length) {
+          return fail(`from_line ${from_line} exceeds file length (${lines.length} lines)`);
+        }
+        if (from_line !== undefined && to_line !== undefined && from_line > to_line) {
+          return fail(`from_line (${from_line}) is greater than to_line (${to_line})`);
+        }
         const a = (from_line ?? 1) - 1;
         const b = Math.min(to_line ?? lines.length, lines.length);
         return text(lines.slice(a, b).map((l, i) => `${String(a + i + 1).padStart(4)}  ${l}`).join("\n"));
@@ -375,29 +396,39 @@ server.registerTool(
     guard(async () => {
       const root = directory ?? path.join(EUCLID_HOME, name);
       if (!path.isAbsolute(root)) return fail("`directory` must be absolute");
-      if (program_id && !isProgramAddress(program_id)) return fail(`${program_id} is not a Solana address`);
-      const prov = program_id ? loadResolution(program_id) : undefined;
+      const pid = program_id?.trim() || undefined;
+      if (pid && !isProgramAddress(pid)) return fail(`${pid} is not a Solana address`);
+      const rawProv = pid ? loadResolution(pid) : undefined;
+      const overridesDiffer =
+        !!rawProv &&
+        ((target_path !== undefined && path.resolve(target_path) !== path.resolve(rawProv.sourcePath)) ||
+          (target_repo !== undefined && target_repo !== rawProv.repo) ||
+          (target_commit !== undefined && target_commit !== rawProv.resolvedCommit && target_commit !== rawProv.commit));
+      const prov = overridesDiffer ? undefined : rawProv;
       const { ws, build } = await initWorkspace(root, name, {
         path: target_path ?? prov?.sourcePath,
         repo: target_repo ?? prov?.repo,
         commit: target_commit ?? prov?.resolvedCommit,
-        programId: program_id, notes, provenance: prov,
+        programId: pid, notes, provenance: prov,
       });
-      setCurrent(ws.root);
-      if (build.missing) return fail(`Workspace created at ${ws.root}, but ${LAKE_MISSING}`);
+      if (build.missing) return fail(`Workspace build failed (cleaned up ${ws.root}): ${LAKE_MISSING}`);
+      if (build.timedOut) return fail(`Workspace library build timed out after 600 s (cleaned up ${ws.root}).`);
       if (build.code !== 0) {
         return fail(
-          `Workspace created at ${ws.root}, but the library build failed. If the output below is about downloading a toolchain, run \`doctor\`.\n` +
+          `Workspace library build failed (cleaned up ${ws.root}). If the output below is about downloading a toolchain, run \`doctor\`.\n` +
             (build.stdout + build.stderr).slice(-2500),
         );
       }
+      setCurrent(ws.root);
       return text(
         `Workspace ready at ${ws.root}\n` +
-          (prov
-            ? `Source: ${prov.sourcePath} — ${provenanceLine(prov)}\n`
-            : program_id
-              ? "Note: this program id has not been resolved. Call `resolve_program` first if you want the certificate to state how the source relates to the deployed program.\n"
-              : "") +
+          (overridesDiffer
+            ? "Warning: resolved provenance for program_id was cleared because target_path / target_repo / target_commit overrides differ from the resolved source.\n"
+            : prov
+              ? `Source: ${prov.sourcePath} — ${provenanceLine(prov)}\n`
+              : pid
+                ? "Note: this program id has not been resolved. Call `resolve_program` first if you want the certificate to state how the source relates to the deployed program.\n"
+                : "") +
           "Writable: Model.lean, Model/*.lean (definitions), Proofs.lean, Proofs/*.lean (proofs).\n" +
           "Next: read the program source, then `catalog`, then write Model.lean with `ws_write` and run `check`.",
       );
@@ -448,7 +479,7 @@ server.registerTool(
   {
     title: "Compile with Lean",
     description:
-      "Type-checks workspace sources with Lean and returns errors with file, line, column and the unsolved goal. Sources must pass lint first. With no `path`, checks Model.lean then Proofs.lean (and everything they import). Use after every edit; iterate until there are no errors. Warnings about `sorry` mean the proof is unfinished.",
+      "Type-checks workspace sources with Lean and returns errors with file, line, column and the unsolved goal. Sources must pass non-sorry lint rules first (`sorry`/`admit` are allowed here for incremental debugging, though `submit` and `certify` reject them). With no `path`, checks Model.lean then Proofs.lean (and everything they import). Use after every edit; iterate until there are no errors. Warnings about `sorry` mean the proof is unfinished.",
     inputSchema: { path: z.string().optional().describe("A single source file to check, e.g. Proofs.lean."), workspace: wsArg },
   },
   ({ path: p, workspace }) =>
@@ -456,11 +487,18 @@ server.registerTool(
       const ws = resolveWs(workspace);
       const files = p ? [path.relative(ws.root, ws.sourcePath(p))] : ["Model.lean", "Proofs.lean"];
       const lint = ws.lint();
-      if (lint.length) {
-        // Lint-clean sources are a precondition for running Lean on them at all.
-        return json({ ok: false, lint, note: "Lean was not run. Remove the listed constructs first (guide section 5)." });
+      const blocking = lint.filter((h) => !h.unfinished);
+      const unfinished = lint.filter((h) => h.unfinished);
+      if (blocking.length) {
+        // Security/metaprogramming lint rules remain a precondition for running Lean.
+        return json({
+          ok: false,
+          lint: blocking,
+          ...(unfinished.length ? { unfinished } : {}),
+          note: "Lean was not run. Remove the listed constructs first (guide section 5).",
+        });
       }
-      const out: Record<string, unknown> = { lint };
+      const out: Record<string, unknown> = { lint: unfinished };
       let ok = true;
       for (const f of files) {
         if (!fs.existsSync(path.join(ws.root, f))) return fail(`${f} does not exist`);
@@ -496,11 +534,11 @@ server.registerTool(
   ({ lean, kind, source, lines, note, workspace }) =>
     guard(() => {
       const ws = resolveWs(workspace);
-      const s = ws.load();
-      s.mappings = s.mappings.filter((m) => !(m.lean === lean && m.kind === kind));
-      s.mappings.push({ lean, kind, source, lines, note });
-      ws.save(s);
-      return text(`Recorded ${kind} ${lean}. ${s.mappings.length} map entries so far.`);
+      const updated = ws.update((s) => {
+        s.mappings = s.mappings.filter((m) => !(m.lean === lean && m.kind === kind));
+        s.mappings.push({ lean, kind, source, lines, note });
+      });
+      return text(`Recorded ${kind} ${lean}. ${updated.mappings.length} map entries so far.`);
     }),
 );
 
@@ -587,7 +625,11 @@ server.registerTool(
     guard(async () => {
       const ws = resolveWs(workspace);
       const prov = ws.load().target.provenance;
-      const deployment = check_deployment && prov ? await deploymentCheck(prov) : undefined;
+      const deployment = check_deployment
+        ? prov
+          ? await deploymentCheck(prov)
+          : "not checked: no resolved program provenance (run `resolve_program` before `workspace_init`)"
+        : undefined;
       const { markdown, json: j } = buildReport(ws, deployment);
       fs.writeFileSync(path.join(ws.root, "CERTIFICATE.md"), markdown + "\n");
       fs.writeFileSync(path.join(ws.root, "certificate.json"), JSON.stringify(j, null, 2) + "\n");

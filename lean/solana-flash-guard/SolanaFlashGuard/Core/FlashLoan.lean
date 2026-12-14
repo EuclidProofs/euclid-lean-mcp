@@ -29,19 +29,24 @@ namespace SolanaFlashGuard.Core
 
 /-- A Solana protocol paired with its mutable external environment, as a state machine
     driven by an adversary whose capital is unconstrained (action amounts are arbitrary). -/
-class AtomicSystem (State : Type) (Action : outParam Type) where
+class AtomicSystem (State : Type) (Action : Type) where
   /-- Single atomic step (protocol instruction OR external environment mutation). -/
   step : State → Action → State
   /-- Slot in which an action executes. -/
   actionSlot : Action → Slot
-  /-- Protocol's net solvency / LP equity denominated in a consistent numeraire. -/
+  /-- Protocol's net solvency / LP equity denominated in a consistent numeraire.
+      **Warning:** Because this returns `Nat`, modeling equity as `assets - liabilities`
+      from a zero-surplus state (`assets = liabilities`) can mask insolvency via
+      saturating `Nat` subtraction (clamping deficits to `0`). For signed solvency
+      (`assets + debt ≥ deposits`), use an explicit invariant (`INV-01` /
+      `InvariantPreserved`) or `FlashLoanSystem` (`FL-02`). -/
   protocolEquity : State → Nat
   /-- Valid / well-formed initial protocol state invariant. -/
   valid : State → Prop
 
 /-- An `AtomicSystem` that also tracks the attacker's own balance sheet, so that a
     flash-loan budget is a real quantity in the model. -/
-class FlashLoanSystem (State : Type) (Action : outParam Type)
+class FlashLoanSystem (State : Type) (Action : Type)
     extends AtomicSystem State Action where
   /-- Attacker's total net wealth (wallet + positions minus flash-loan debt). -/
   attackerWealth : State → Int
@@ -55,7 +60,7 @@ def execBundle {State Action : Type} [sys : AtomicSystem State Action]
   bundle.foldl sys.step s
 
 theorem execBundle_nil {State Action : Type} [AtomicSystem State Action] (s : State) :
-    execBundle s [] = s := rfl
+    execBundle s ([] : List Action) = s := rfl
 
 theorem execBundle_cons {State Action : Type} [AtomicSystem State Action]
     (s : State) (a : Action) (rest : List Action) :

@@ -57,7 +57,10 @@ kernel-checked negation, not an opinion.
 > Verify the Solana program `<address>` with Euclid.
 
 `resolve_program` asks the [OtterSec verify API](https://verify.osec.io) what it knows
-about the address and answers in one of four ways:
+about the address and answers in one of four ways (note: it requires a base58 mainnet
+`program_id`; if you only have a local directory or repository URL without an address,
+clone/inspect the source locally and pass `target_path` to `workspace_init`, since
+`workspace_init` records `target_repo` as metadata only and does not clone it):
 
 | Outcome | When | What the certificate says |
 | --- | --- | --- |
@@ -88,7 +91,7 @@ Flash-Loans-Lean uses); elan fetches it on first use.
 ```bash
 git clone https://github.com/EuclidProofs/euclid-lean-mcp && cd euclid-lean-mcp
 npm install       # also compiles the server into dist/
-npm test          # resolution checks + 16 end-to-end checks, about a minute
+npm test          # resolution checks + 17 end-to-end checks, about a minute
 npm run demo      # audits examples/toy-vault and prints the certificate
 ```
 
@@ -132,8 +135,9 @@ audit workspace.
 **Checked by machine**
 
 1. Each statement is the catalog property applied to named constants of the model. The
-   agent cannot reword it: bindings must be plain identifiers, and the server generates
-   both `Challenge.lean` (statements) and `Solution.lean` (statement := the agent's proof).
+   agent cannot reword it: bindings must be plain identifiers (or integer literals for `Nat`
+   parameters such as `ORC-04`'s `maxStale`), and the server generates both
+   `Challenge.lean` (statements) and `Solution.lean` (statement := the agent's proof).
 2. `lake comparator` rebuilds from a clean copy, confirms the two files state the same
    theorems, checks that only `propext`, `Quot.sound` and `Classical.choice` are used, and
    replays every proof through the kernel. With `paranoid` it also replays through the
@@ -173,10 +177,12 @@ Flash-Loans-Lean's CI; the comparator workflow itself has not been run yet.
 ## Security of the server itself
 
 The server compiles Lean files written by the agent on your machine. A lint pass refuses
-to run Lean on sources containing `#eval`, `run_cmd`, `initialize`, macros, `import Lean`
-and similar, which removes the usual ways for Lean source to execute code at compile time.
-A lint is not a sandbox. Run the server with the same trust you give the agent itself,
-and rely on the sandboxed `certify` (Linux or CI) for anything you publish.
+to run Lean on sources containing `run_cmd`, `initialize`, macros, `import Lean` and
+similar, which removes the usual ways for Lean source to execute code at compile time;
+`check` allows `sorry`/`admit` warnings for incremental debugging, while `submit` and
+`certify` reject them. A lint is not a sandbox. Run the server with the same trust you
+give the agent itself, and rely on the sandboxed `certify` (Linux or CI) for anything
+you publish.
 
 ## Tested
 

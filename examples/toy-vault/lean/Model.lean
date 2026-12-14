@@ -5,7 +5,9 @@ import SolanaFlashGuard
 
 Each definition mirrors one expression of the Rust source. `Nat` stands in for the
 `u128` intermediates; none of the modelled expressions can overflow `u128` for `u64`
-inputs, so overflow reverts are not modelled.
+inputs, so overflow reverts are not modelled. Note also that when `totalShares > 0`
+and `totalAssets = 0`, Rust panics on division by zero (line 24) while Lean `mulDivFloor`
+returns `0`; none of the modelled theorems rely on that case.
 -/
 
 open SolanaFlashGuard.Core

@@ -18,7 +18,7 @@ theorem valid_inhabited : ValidInhabited ExampleVaultState ExampleAction :=
 
 /-- In the template model no action ever changes `vaultBuffer`. -/
 theorem equity_never_moves : EquityResponsive.Refuted ExampleVaultState ExampleAction := by
-  intro s a
+  intro s a _
   apply Nat.le_antisymm
   · cases a with
     | externalDonate _ _ => exact Nat.le_refl _
@@ -45,9 +45,33 @@ theorem stake_valid_inhabited : ValidInhabited GatedStakeState StakeAction :=
   ⟨{ currentSlot := 0, honestStake := 0, rewardPool := 0, attackerWallet := 0, attackerDebt := 0,
      attackerStake := 0, lastDepositSlot := 0 }, rfl⟩
 
-/-- A claim one slot after staking pays a reward, so the model can express extraction. -/
-theorem wealth_responsive : WealthResponsive GatedStakeState StakeAction :=
-  ⟨{ currentSlot := 0, honestStake := 5, rewardPool := 10, attackerWallet := 0, attackerDebt := 0,
-     attackerStake := 5, lastDepositSlot := 0 }, .claim 1, by decide⟩
+/-- From a valid starting state (`attackerStake = 0`), no single action changes attacker net wealth. -/
+theorem wealth_never_moves : WealthResponsive.Refuted GatedStakeState StakeAction := by
+  intro s a hv
+  cases a with
+  | deposit sl amt =>
+    change ((s.attackerWallet - min amt s.attackerWallet +
+              (s.attackerStake + min amt s.attackerWallet) : Nat) : Int) -
+             (s.attackerDebt : Int) =
+           ((s.attackerWallet + s.attackerStake : Nat) : Int) - (s.attackerDebt : Int)
+    have : min amt s.attackerWallet ≤ s.attackerWallet := Nat.min_le_right _ _
+    omega
+  | claim sl =>
+    have hzero : s.attackerStake = 0 := hv
+    have hblocked : ¬(sl > s.lastDepositSlot ∧ s.attackerStake > 0) := by omega
+    have heq : gatedStakeStep s (.claim sl) = s := by
+      unfold gatedStakeStep
+      simp only [hblocked, ↓reduceIte]
+    change FlashLoanSystem.attackerWealth (Action := StakeAction) (gatedStakeStep s (.claim sl)) =
+           FlashLoanSystem.attackerWealth (Action := StakeAction) s
+    rw [heq]
+  | withdraw _ amt =>
+    have hzero : s.attackerStake = 0 := hv
+    change ((s.attackerWallet + min amt s.attackerStake +
+              (s.attackerStake - min amt s.attackerStake) : Nat) : Int) -
+             (s.attackerDebt : Int) =
+           ((s.attackerWallet + s.attackerStake : Nat) : Int) - (s.attackerDebt : Int)
+    have : min amt s.attackerStake ≤ s.attackerStake := Nat.min_le_right _ _
+    omega
 
 end Proofs.Template

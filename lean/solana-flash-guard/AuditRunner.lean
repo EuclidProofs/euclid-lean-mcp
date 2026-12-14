@@ -1,5 +1,6 @@
 import Lean
 import SolanaFlashGuard
+import SolanaFlashGuard.Core.AxiomAudit
 
 /-!
 # Solana Flash Guard — Automated Kernel Axiom Auditor CLI
@@ -75,7 +76,23 @@ def auditedTheorems : List (String × Name) := [
   ("Common #10 (Flash-Safe)", ``SolanaFlashGuard.Exploits.CommonFlashLoan.cei_preserves_solvency_across_all_bundles),
 
   -- Protocol Template
-  ("Template (Flash-Safe)",   ``SolanaFlashGuard.Template.example_protocol_flash_loan_immune)
+  ("Template (Flash-Safe)",   ``SolanaFlashGuard.Template.example_protocol_flash_loan_immune),
+
+  -- Core & Environments
+  ("Core (Floor ≤ Ceil)",          ``SolanaFlashGuard.Core.mulDivFloor_le_mulDivCeil),
+  ("Core (RoundTrip Floor)",       ``SolanaFlashGuard.Core.roundTrip_floor_le),
+  ("Core (FeeCeil Pos)",           ``SolanaFlashGuard.Core.feeCeil_pos),
+  ("Core (FeeCeil Bounded)",       ``SolanaFlashGuard.Core.feeCeil_le),
+  ("Core (Sub FeeCeil)",           ``SolanaFlashGuard.Core.sub_feeCeil_le_applyFeeFloor),
+  ("Core (Equity Lifting)",        ``SolanaFlashGuard.Core.equityNonDecreasing_of_step),
+  ("Core (Equity WithFlashLoan)",  ``SolanaFlashGuard.Core.EquityNonDecreasing.withFlashLoan),
+  ("Core (Extraction Lifting)",    ``SolanaFlashGuard.Core.noAtomicExtraction_of_step),
+  ("Env (StakePool Donate)",       ``SolanaFlashGuard.Environments.StakePool.donate_exceeds_any_rate),
+  ("Env (StakePool Slash)",        ``SolanaFlashGuard.Environments.StakePool.slash_can_zero),
+  ("Env (AMM Flash Pump A)",       ``SolanaFlashGuard.Environments.ConstantProductAMM.flash_pump_exceeds_any_price),
+  ("Env (AMM Flash Pump B)",       ``SolanaFlashGuard.Environments.ConstantProductAMM.flash_pump_B_exceeds_any_price),
+  ("Env (Pyth Band)",              ``SolanaFlashGuard.Environments.PythFeed.lower_le_upper),
+  ("Env (Vault RoundTrip)",        ``SolanaFlashGuard.Environments.TokenVault.deposit_redeem_roundTrip_le)
 ]
 
 unsafe def main : IO UInt32 := do
@@ -86,17 +103,28 @@ unsafe def main : IO UInt32 := do
   IO.println "========================================================================="
   let mut failures : Nat := 0
   for (label, thmName) in auditedTheorems do
-    let res ← auditTheorem env thmName
-    let status := if res.passed then "PASS" else "FAIL"
-    let axStr :=
-      if res.usedAxioms.isEmpty then "(none)"
-      else String.intercalate ", " (res.usedAxioms.map toString)
-    IO.println s!"[{status}] {label} -> {thmName}"
-    IO.println s!"       axioms: {axStr}"
-    if !res.passed then
+    let attempt ←
+      try
+        let res ← auditTheorem env thmName
+        pure (Except.ok res)
+      catch e =>
+        pure (Except.error e.toString)
+    match attempt with
+    | .error err =>
       failures := failures + 1
-      let badStr := String.intercalate ", " (res.disallowed.map toString)
-      IO.println s!"       DISALLOWED AXIOMS: {badStr}"
+      IO.println s!"[FAIL] {label} -> {thmName}"
+      IO.println s!"       ERROR: {err}"
+    | .ok res =>
+      let status := if res.passed then "PASS" else "FAIL"
+      let axStr :=
+        if res.usedAxioms.isEmpty then "(none)"
+        else String.intercalate ", " (res.usedAxioms.map toString)
+      IO.println s!"[{status}] {label} -> {thmName}"
+      IO.println s!"       axioms: {axStr}"
+      if !res.passed then
+        failures := failures + 1
+        let badStr := String.intercalate ", " (res.disallowed.map toString)
+        IO.println s!"       DISALLOWED AXIOMS: {badStr}"
   IO.println "========================================================================="
   if failures == 0 then
     IO.println s!"ALL {auditedTheorems.length} THEOREMS PASSED WITH ZERO `sorry` AND ZERO CUSTOM AXIOMS."

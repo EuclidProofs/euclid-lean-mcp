@@ -47,7 +47,7 @@ export const CATALOG: CatalogEntry[] = [
     params: [STATE, ACTION],
     appliesWhen: "The program holds pooled value (LP equity, insurance/earn pool, reserves) that instructions can pay out of.",
     refuteHint: "Give a state, a slot and a short action list (usually: hostile environment move, then one protocol instruction) and show equity strictly drops. Close numeric goals with `decide`.",
-    proveHint: "Prove equity never drops across ONE step for every action (`cases a`), then `apply equityNonDecreasing_of_step`.",
+    proveHint: "Prove equity never drops across ONE step for every action (`cases a`), then `apply equityNonDecreasing_of_step`. Caution: `protocolEquity` returns `Nat`, so `assets - liabilities` truncates deficits to 0 from a 0-surplus state; use `INV-01` or `FL-02` for signed solvency.",
     references: [
       "SolanaFlashGuard/Core/FlashLoan.lean (equityNonDecreasing_of_step)",
       "SolanaFlashGuard/Exploits/HyloFamily/HyloDualRateDonation.lean (hylo_conservative_flash_loan_immune)",
@@ -92,8 +92,8 @@ export const CATALOG: CatalogEntry[] = [
     instance: "FlashLoanSystem",
     params: [STATE, ACTION],
     appliesWhen: "Always, whenever FL-02 is submitted.",
-    refuteHint: "Refutable when `attackerWealth` is constant. FL-02 then holds trivially and means nothing unless the attacker's wallet, positions and debt are truly unaffected by every instruction. Usually: model the attacker.",
-    proveHint: "Any one state (it need not be valid) and one action where the attacker's net wealth moves, e.g. a reward claim. Close with `by decide`.",
+    refuteHint: "Refutable when `attackerWealth` is constant across valid states. FL-02 then holds trivially and means nothing unless the attacker's wallet, positions and debt are truly unaffected by every instruction. Usually: model the attacker.",
+    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where the attacker's net wealth moves, e.g. a reward claim. Close with `by unfold Model.valid; decide` or `by decide`.",
     references: [],
   },
   {
@@ -105,8 +105,8 @@ export const CATALOG: CatalogEntry[] = [
     instance: "AtomicSystem",
     params: [STATE, ACTION],
     appliesWhen: "Always, whenever FL-01 is submitted.",
-    refuteHint: "Refutable when no modelled action can move equity at all. FL-01 then holds trivially: a real guarantee only if the model contains every path that pays out.",
-    proveHint: "Any one state (it need not be valid) and one action where equity changes: a fee accrual, an honest gain, a loss.",
+    refuteHint: "Refutable when no modelled action can move equity in any valid state. FL-01 then holds trivially: a real guarantee only if the model contains every path that pays out.",
+    proveHint: "Exhibit one valid state (`sys.valid s`) and one action where equity changes: a fee accrual, an honest gain, a loss.",
     references: [],
   },
   {
@@ -212,8 +212,8 @@ export const CATALOG: CatalogEntry[] = [
       { name: "totalShares", kind: "ident", type: "P → Nat", doc: "Share supply." },
     ],
     appliesWhen: "Pools that can carry a pending / unsettled loss (liquidation shortfall, bad debt, slashing) while withdrawals stay open.",
-    refuteHint: "A pool with pendingLoss > 0 where payout is computed from gross assets.",
-    proveHint: "`mulDivFloor_mul_le` on the payout formula.",
+    refuteHint: "A pool with pendingLoss > 0 where payout is computed from gross assets, or `totalShares = 0` with `payout > 0`.",
+    proveHint: "Handle `totalShares p = 0 → payout p shares = 0` (`by_cases h0 : p.totalShares = 0`), then `mulDivFloor_mul_le` on the payout formula.",
     references: ["SolanaFlashGuard/Exploits/HyloFamily/StabilityPoolCascade.lean"],
   },
   {

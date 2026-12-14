@@ -83,29 +83,29 @@ theorem ValidInhabited.not_of_refuted {State Action : Type} [AtomicSystem State 
     (h : ValidInhabited.Refuted State Action) : ¬ ValidInhabited State Action :=
   fun ⟨s, hs⟩ => h s hs
 
-/-- **SAN-02** In some state, some action changes attacker wealth. If none does, the
+/-- **SAN-02** In some valid state, some action changes attacker wealth. If none does, the
     model cannot express extraction and FL-02 is trivially true. -/
 def WealthResponsive (State Action : Type) [sys : FlashLoanSystem State Action] : Prop :=
-  ∃ (s : State) (a : Action), sys.attackerWealth (sys.step s a) ≠ sys.attackerWealth s
+  ∃ (s : State) (a : Action), sys.valid s ∧ sys.attackerWealth (sys.step s a) ≠ sys.attackerWealth s
 
 def WealthResponsive.Refuted (State Action : Type) [sys : FlashLoanSystem State Action] : Prop :=
-  ∀ (s : State) (a : Action), sys.attackerWealth (sys.step s a) = sys.attackerWealth s
+  ∀ (s : State) (a : Action), sys.valid s → sys.attackerWealth (sys.step s a) = sys.attackerWealth s
 
 theorem WealthResponsive.not_of_refuted {State Action : Type} [FlashLoanSystem State Action]
     (h : WealthResponsive.Refuted State Action) : ¬ WealthResponsive State Action :=
-  fun ⟨s, a, hne⟩ => hne (h s a)
+  fun ⟨s, a, hv, hne⟩ => hne (h s a hv)
 
-/-- **SAN-03** In some state, some action changes protocol equity. If none does, the
+/-- **SAN-03** In some valid state, some action changes protocol equity. If none does, the
     model cannot express a loss and FL-01 is trivially true. -/
 def EquityResponsive (State Action : Type) [sys : AtomicSystem State Action] : Prop :=
-  ∃ (s : State) (a : Action), sys.protocolEquity (sys.step s a) ≠ sys.protocolEquity s
+  ∃ (s : State) (a : Action), sys.valid s ∧ sys.protocolEquity (sys.step s a) ≠ sys.protocolEquity s
 
 def EquityResponsive.Refuted (State Action : Type) [sys : AtomicSystem State Action] : Prop :=
-  ∀ (s : State) (a : Action), sys.protocolEquity (sys.step s a) = sys.protocolEquity s
+  ∀ (s : State) (a : Action), sys.valid s → sys.protocolEquity (sys.step s a) = sys.protocolEquity s
 
 theorem EquityResponsive.not_of_refuted {State Action : Type} [AtomicSystem State Action]
     (h : EquityResponsive.Refuted State Action) : ¬ EquityResponsive State Action :=
-  fun ⟨s, a, hne⟩ => hne (h s a)
+  fun ⟨s, a, hv, hne⟩ => hne (h s a hv)
 
 /-! ## Instruction-boundary invariants -/
 
@@ -215,23 +215,31 @@ theorem DonationNoProfit.not_of_refuted {S : Type} {valid : S → Prop}
   fun hp => let ⟨s, a, d, hv, hgt⟩ := h; Nat.lt_irrefl _ (Nat.lt_of_lt_of_le hgt (hp s a d hv))
 
 /-- **SET-01** A withdrawal of `shares` pays at most its pro-rata slice of *net* equity
-    (pending losses are settled before anyone exits). -/
+    (pending losses are settled before anyone exits), and pays `0` when `totalShares = 0`. -/
 def ProRataOfNet {P : Type} (valid : P → Prop) (payout : P → Nat → Nat)
     (netEquity : P → Nat) (totalShares : P → Nat) : Prop :=
   ∀ (p : P) (shares : Nat), valid p → shares ≤ totalShares p →
-    payout p shares * totalShares p ≤ shares * netEquity p
+    payout p shares * totalShares p ≤ shares * netEquity p ∧
+    (totalShares p = 0 → payout p shares = 0)
 
 def ProRataOfNet.Refuted {P : Type} (valid : P → Prop) (payout : P → Nat → Nat)
     (netEquity : P → Nat) (totalShares : P → Nat) : Prop :=
   ∃ (p : P) (shares : Nat), valid p ∧ shares ≤ totalShares p ∧
-    payout p shares * totalShares p > shares * netEquity p
+    (payout p shares * totalShares p > shares * netEquity p ∨
+      (totalShares p = 0 ∧ payout p shares > 0))
 
 theorem ProRataOfNet.not_of_refuted {P : Type} {valid : P → Prop} {payout : P → Nat → Nat}
     {netEquity totalShares : P → Nat}
     (h : ProRataOfNet.Refuted valid payout netEquity totalShares) :
-    ¬ ProRataOfNet valid payout netEquity totalShares :=
-  fun hp => let ⟨p, sh, hv, hle, hgt⟩ := h
-            Nat.lt_irrefl _ (Nat.lt_of_lt_of_le hgt (hp p sh hv hle))
+    ¬ ProRataOfNet valid payout netEquity totalShares := by
+  intro hp
+  obtain ⟨p, sh, hv, hle, hor⟩ := h
+  obtain ⟨hpro, hz⟩ := hp p sh hv hle
+  cases hor with
+  | inl hgt => exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le hgt hpro)
+  | inr hzero =>
+    have hpz := hz hzero.1
+    omega
 
 /-! ## Oracles and externally controlled state -/
 
